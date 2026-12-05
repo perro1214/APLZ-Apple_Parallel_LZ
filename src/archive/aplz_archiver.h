@@ -410,8 +410,7 @@ class AszIoPool {
     std::atomic<size_t>               remaining_{0u};
     std::atomic<bool>                 stop_{false};
 
-    void worker_loop(size_t id) {
-        dispatch_semaphore_t my_sem = wake_sems_[id];
+    void worker_loop(size_t id, dispatch_semaphore_t my_sem) {
         while (true) {
             dispatch_semaphore_wait(my_sem, DISPATCH_TIME_FOREVER);
             if (stop_.load(std::memory_order_acquire)) return;
@@ -440,10 +439,15 @@ public:
     void run(size_t n_threads, Fn&& fn) {
         if (n_threads <= 1u) { fn(0u); return; }
         const size_t need_extra = n_threads - 1u;
-        while (workers_.size() < need_extra) {
-            size_t wid = workers_.size();
-            wake_sems_.push_back(dispatch_semaphore_create(0));
-            workers_.emplace_back(&AszIoPool::worker_loop, this, wid);
+        if (workers_.size() < need_extra) {
+            wake_sems_.reserve(need_extra);
+            workers_.reserve(need_extra);
+            while (workers_.size() < need_extra) {
+                size_t wid = workers_.size();
+                dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                wake_sems_.push_back(sem);
+                workers_.emplace_back(&AszIoPool::worker_loop, this, wid, sem);
+            }
         }
         task_ = [&fn](size_t wid) { fn(wid + 1u); };
         remaining_.store(need_extra, std::memory_order_release);
