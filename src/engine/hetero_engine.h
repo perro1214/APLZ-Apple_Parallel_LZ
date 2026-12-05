@@ -421,6 +421,12 @@ public:
     // ═══════════════════════════════════════════════════════════════════════════
     // 圧縮コア: 3 スロット完全非同期パイプライン (Zero-Cold-Start Hybrid CPU/GPU)
     // ═══════════════════════════════════════════════════════════════════════════
+    static inline size_t worst_case_packed_size(size_t in_size) noexcept {
+        const uint32_t num_blocks = (in_size == 0u) ? 0u : (uint32_t)((in_size + HX_BLOCK_SIZE - 1u) / HX_BLOCK_SIZE);
+        const size_t header_total = sizeof(HxArchiveHeader) + (size_t)num_blocks * sizeof(uint64_t);
+        return in_size + header_total + (size_t)num_blocks * sizeof(HxBlockHeader) + 4096u;
+    }
+
     bool compress_core(
         const uint8_t*        in_data,
         size_t                in_size,
@@ -430,7 +436,9 @@ public:
         HxTimingStats*        stats = nullptr,
         uint64_t*             out_written_bytes = nullptr,
         uint32_t*             out_stream_crc    = nullptr,
-        uint32_t*             out_raw_crc       = nullptr
+        uint32_t*             out_raw_crc       = nullptr,
+        HxRawBuf*             out_raw           = nullptr, // ゼロ初期化レス再利用 RAM 出力時 (非 nullptr)
+        uint8_t*              out_direct        = nullptr  // 呼び出し側確保済みリングスロットへ完全ゼロコピー直接出力時 (非 nullptr)
     ) {
         HxTimingStats st;
         CFTimeInterval t_all0 = CACurrentMediaTime();
@@ -456,7 +464,17 @@ public:
         const bool       want_crc     = (out_stream_crc != nullptr);
         const bool       want_raw_crc = (out_raw_crc != nullptr);
 
-        if (out_vec) {
+        uint8_t* raw_dst = out_direct;
+        if (raw_dst) {
+            // リング書出器スロットへ中間コピー完全ゼロで直接パッキング!
+            memcpy(raw_dst, &hdr, sizeof(hdr));
+        } else if (out_raw) {
+            // ゼロ初期化ゼロ・realloc ゼロの再利用バッファへ直接パッキング!
+            out_raw->ensure(worst_case_packed_size(in_size));
+            raw_dst = out_raw->data();
+            if (!raw_dst) return false;
+            memcpy(raw_dst, &hdr, sizeof(hdr));
+        } else if (out_vec) {
             out_vec->clear();
             // 再確保ゼロ保証 (FP16 や Random でも途中 realloc + 64 MiB コピーを完全排除!)
             out_vec->reserve(in_size + header_total + (size_t)num_blocks * sizeof(HxBlockHeader) + 4096u);
@@ -478,7 +496,9 @@ public:
         }
 
         dispatch_queue_t     par_q      = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
-        dispatch_queue_t     write_q    = dispatch_queue_create("aplzx.enc.write", DISPATCH_QUEUE_SERIAL);
+        dispatch_queue_attr_t wq_attr   = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
+        dispatch_queue_t     write_q    = dispatch_queue_create("aplzx.enc.write", wq_attr);
         dispatch_semaphore_t slot_sem   = dispatch_semaphore_create(N_SLOTS);
         dispatch_group_t     done_grp   = dispatch_group_create();
 
@@ -562,7 +582,7 @@ public:
                         bp.lz_tail_lit_size = lz_outs_ptr[ib].tail_lit_size;
                         bp.lz_extra_size    = lz_outs_ptr[ib].extra_size;
                     } else {
-                        bp.codec_id       = HX_CODEC_RANS_ONLY;
+                        bp.codec_id       = pr.high_entropy ? HX_CODEC_RAW : HX_CODEC_RANS_ONLY;
                         bp.plane_raw_mask = 0u;
                     }
                 }
@@ -678,75 +698,13 @@ public:
                     sbuf = slot.cpu_streams.data();
                 }
 
-                // 並列ストリーム集約 (RANS_ONLY は NEON 1 パスで各プレーン直書き!)
                 const BlockFillTask* ft_ptr = fill_tasks;
-                dispatch_apply(n_fill, par_q, ^(size_t idx) {
-                    const BlockFillTask& ft = ft_ptr[idx];
-                    if (ft.kind == 0u) {
-                        const uint8_t* src = in_data + batch_off + (size_t)ft.ib * HX_BLOCK_SIZE;
-                        if (ft.xform_id == HX_XFORM_SHUFFLE2 && ft.n_planes == 2u) {
-                            hx_neon_shuffle2_planes(src, ft.raw_size, sbuf + ft.dst_off[0], sbuf + ft.dst_off[1]);
-                        } else if (ft.xform_id == HX_XFORM_SHUFFLE4 && ft.n_planes == 4u) {
-                            hx_neon_shuffle4_planes(src, ft.raw_size,
-                                                    sbuf + ft.dst_off[0], sbuf + ft.dst_off[1],
-                                                    sbuf + ft.dst_off[2], sbuf + ft.dst_off[3]);
-                        } else if (ft.xform_id != HX_XFORM_NONE) {
-                            hx_neon_transform_forward(src, sbuf + ft.dst_off[0], ft.raw_size, ft.xform_id);
-                        } else {
-                            memcpy(sbuf + ft.dst_off[0], src, ft.raw_size);
-                        }
-                    } else {
-                        const HxLzBlockOutput& lo = lz_outs_ptr[ft.ib];
-                        if (ft.len[0] > 0u) memcpy(sbuf + ft.dst_off[0], lo.literals.data(), ft.len[0]);
-                        if (ft.len[1] > 0u) memcpy(sbuf + ft.dst_off[1], lo.ll_codes.data(), ft.len[1]);
-                        if (ft.len[2] > 0u) memcpy(sbuf + ft.dst_off[2], lo.ml_codes.data(), ft.len[2]);
-                        if (ft.len[3] > 0u) memcpy(sbuf + ft.dst_off[3], lo.of_codes.data(), ft.len[3]);
-                        if (ft.extra_len > 0u) memcpy(extra_dst_base + ft.extra_off, lo.extra_bits.data(), ft.extra_len);
-                    }
-                });
+                const bool cpu_fused_zero_copy = (!use_gpu && n_fill >= 8u && !(n_tiles > n_streams && n_streams < 64u));
 
-                if (use_gpu) {
-                    memcpy(slot.buf_sjobs.contents, local_jobs, (size_t)n_streams * sizeof(HxRansStreamJob));
-                    slot.used_gpu = true;
-                    dispatch_semaphore_t gsem = slot.gpu_done_sem;
-
-                    @autoreleasepool {
-                        id<MTLCommandBuffer> cb = [cq commandBuffer];
-                        {
-                            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                            [enc setComputePipelineState:pso_rans_build];
-                            [enc setBuffer:slot.buf_streams offset:0 atIndex:0];
-                            [enc setBuffer:slot.buf_sjobs   offset:0 atIndex:1];
-                            [enc setBuffer:slot.buf_enc_sym offset:0 atIndex:2];
-                            [enc dispatchThreadgroups:MTLSizeMake(n_streams, 1, 1)
-                                 threadsPerThreadgroup:MTLSizeMake(HX_TG_SIZE, 1, 1)];
-                            [enc endEncoding];
-                        }
-                        {
-                            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                            [enc setComputePipelineState:pso_rans_enc];
-                            [enc setBuffer:slot.buf_streams offset:0 atIndex:0];
-                            [enc setBuffer:slot.buf_sjobs   offset:0 atIndex:1];
-                            [enc setBuffer:slot.buf_enc_sym offset:0 atIndex:2];
-                            [enc setBuffer:slot.buf_words   offset:0 atIndex:3];
-                            [enc setBuffer:slot.buf_fstates offset:0 atIndex:4];
-                            [enc setBuffer:slot.buf_tmeta   offset:0 atIndex:5];
-                            [enc dispatchThreadgroups:MTLSizeMake(n_streams, 1, 1)
-                                 threadsPerThreadgroup:MTLSizeMake(HX_TG_SIZE, 1, 1)];
-                            [enc endEncoding];
-                        }
-                        [cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
-                            if (completed.error) {
-                                fprintf(stderr, "[ERR] GPU batch rANS error: %s\n",
-                                        completed.error.localizedDescription.UTF8String);
-                                pipe_failed = true;
-                            }
-                            dispatch_semaphore_signal(gsem);
-                        }];
-                        [cb commit]; // 非同期投入! CPU は即座に次スロットへ!
-                    }
-                } else {
-                    // CPU 全コア ブランチレス 32-way rANS (GPU とビット完全一致・Metal 起動遅延 0ms!)
+                if (cpu_fused_zero_copy) {
+                    // CPU 1-Pass L1D 融合 32-way rANS:
+                    // LZ 4 ストリームを sbuf へ中間コピーせず L1D/L2 から直接 rANS 符号化!
+                    // (RAW フォールバック発生ストリームのみ sbuf へ退避し、GPU と 100% ビット完全一致!)
                     HxRansStreamJob* cj   = (HxRansStreamJob*)slot.cpu_sjobs.data();
                     Rans32EncSym*    csym = (Rans32EncSym*)slot.cpu_enc_sym.data();
                     uint16_t*        cw   = (uint16_t*)slot.cpu_words.data();
@@ -754,53 +712,15 @@ public:
                     Rans32TileMeta*  ctm  = (Rans32TileMeta*)slot.cpu_tmeta.data();
                     memcpy(cj, local_jobs, (size_t)n_streams * sizeof(HxRansStreamJob));
 
-                    if (n_tiles > n_streams && n_streams < 64u) {
-                        // ストリーム数が少なく複数タイル構成 (FP16 32ストリーム×2タイル等) はタイル粒度で並列化して E-core 偏りを解消!
-                        struct TileTask { uint16_t si; uint16_t local_t; };
-                        TileTask ttasks[MAX_TILES_MB];
-                        for (uint32_t si = 0u; si < n_streams; ++si) {
-                            for (uint32_t t = 0u; t < cj[si].num_tiles; ++t) {
-                                ttasks[cj[si].first_tile_idx + t] = { (uint16_t)si, (uint16_t)t };
-                            }
-                        }
-                        std::vector<Rans32CpuFastSym> fast_syms((size_t)n_streams * HX_N_SYMBOLS);
-                        Rans32CpuFastSym* fs_pool = fast_syms.data();
-                        dispatch_apply(n_streams, par_q, ^(size_t si) {
-                            HxRansStreamJob& sj = cj[si];
-                            Rans32BlockMeta bm;
-                            Rans32EncSym* my_sym = csym + si * HX_N_SYMBOLS;
-                            rans32_cpu_build_tables_fast(sbuf + sj.data_offset, sj.raw_size, my_sym, &bm);
-                            sj.mode      = bm.mode;
-                            sj.rle_byte  = bm.rle_byte;
-                            sj.n_nonzero = bm.n_nonzero;
-                            if (bm.mode == HX_SUB_RANS) {
-                                rans32_build_fast_enc_sym(my_sym, fs_pool + si * HX_N_SYMBOLS);
-                            }
-                        });
-                        const TileTask* tt_ptr = ttasks;
-                        dispatch_apply(n_tiles, par_q, ^(size_t tgid) {
-                            uint32_t si = tt_ptr[tgid].si;
-                            uint32_t t  = tt_ptr[tgid].local_t;
-                            const HxRansStreamJob& sj = cj[si];
-                            uint32_t loff = t * HX_TILE_SIZE;
-                            uint32_t tlen = std::min(HX_TILE_SIZE, sj.raw_size - loff);
-                            if (sj.mode == HX_SUB_RLE) {
-                                ctm[tgid] = { HX_SUB_RLE, sj.rle_byte, tlen, 0u };
-                            } else if (sj.mode == HX_SUB_RAW || tlen < HX_MIN_RANS_LEN) {
-                                ctm[tgid] = { HX_SUB_RAW, 0u, tlen, tlen };
-                            } else {
-                                rans32_encode_tile_fast_with_table(sbuf + sj.data_offset + loff, tlen,
-                                                                   fs_pool + (size_t)si * HX_N_SYMBOLS,
-                                                                   cw + (size_t)tgid * HX_TILE_MAX_WORDS,
-                                                                   cfs + (size_t)tgid * HX_LANES,
-                                                                   &ctm[tgid]);
-                            }
-                        });
-                    } else {
-                        dispatch_apply(n_streams, par_q, ^(size_t si) {
-                            HxRansStreamJob& sj = cj[si];
-                            const uint8_t* sdata = sbuf + sj.data_offset;
-                            Rans32EncSym*  my_sym = csym + si * HX_N_SYMBOLS;
+                    dispatch_apply(n_fill, par_q, ^(size_t idx) {
+                        const BlockFillTask& ft = ft_ptr[idx];
+                        const BlockPlan& bp     = plans_ptr[ft.ib];
+
+                        auto encode_one_stream = [&](int32_t sidx, const uint8_t* sdata,
+                                                     uint32_t dst_off, bool already_in_sbuf) {
+                            if (sidx < 0) return;
+                            HxRansStreamJob& sj   = cj[sidx];
+                            Rans32EncSym*  my_sym = csym + (size_t)sidx * HX_N_SYMBOLS;
                             Rans32BlockMeta bm;
                             rans32_cpu_build_tables_fast(sdata, sj.raw_size, my_sym, &bm);
                             sj.mode      = bm.mode;
@@ -811,6 +731,8 @@ public:
                             if (bm.mode == HX_SUB_RANS) {
                                 rans32_build_fast_enc_sym(my_sym, fsym);
                             }
+                            bool need_raw_copy = (bm.mode == HX_SUB_RAW);
+                            bool any_rans_tile = false;
                             for (uint32_t t = 0u; t < sj.num_tiles; ++t) {
                                 uint32_t tgid = sj.first_tile_idx + t;
                                 uint32_t loff = t * HX_TILE_SIZE;
@@ -819,14 +741,202 @@ public:
                                     ctm[tgid] = { HX_SUB_RLE, bm.rle_byte, tlen, 0u };
                                 } else if (bm.mode == HX_SUB_RAW || tlen < HX_MIN_RANS_LEN) {
                                     ctm[tgid] = { HX_SUB_RAW, 0u, tlen, tlen };
+                                    need_raw_copy = true;
                                 } else {
                                     rans32_encode_tile_fast_with_table(sdata + loff, tlen, fsym,
                                                                        cw + (size_t)tgid * HX_TILE_MAX_WORDS,
                                                                        cfs + (size_t)tgid * HX_LANES,
                                                                        &ctm[tgid]);
+                                    if (ctm[tgid].mode == HX_SUB_RAW)       need_raw_copy = true;
+                                    else if (ctm[tgid].mode == HX_SUB_RANS) any_rans_tile = true;
                                 }
                             }
-                        });
+                            if (bm.mode == HX_SUB_RANS && !any_rans_tile) need_raw_copy = true;
+                            if (!already_in_sbuf && need_raw_copy) {
+                                memcpy(sbuf + dst_off, sdata, sj.raw_size);
+                            }
+                        };
+
+                        if (ft.kind == 0u) {
+                            const uint8_t* src = in_data + batch_off + (size_t)ft.ib * HX_BLOCK_SIZE;
+                            if (ft.xform_id == HX_XFORM_SHUFFLE2 && ft.n_planes == 2u) {
+                                hx_neon_shuffle2_planes(src, ft.raw_size, sbuf + ft.dst_off[0], sbuf + ft.dst_off[1]);
+                            } else if (ft.xform_id == HX_XFORM_SHUFFLE4 && ft.n_planes == 4u) {
+                                hx_neon_shuffle4_planes(src, ft.raw_size,
+                                                        sbuf + ft.dst_off[0], sbuf + ft.dst_off[1],
+                                                        sbuf + ft.dst_off[2], sbuf + ft.dst_off[3]);
+                            } else if (ft.xform_id != HX_XFORM_NONE) {
+                                hx_neon_transform_forward(src, sbuf + ft.dst_off[0], ft.raw_size, ft.xform_id);
+                            } else {
+                                memcpy(sbuf + ft.dst_off[0], src, ft.raw_size);
+                            }
+                            for (uint32_t p = 0u; p < ft.n_planes; ++p) {
+                                encode_one_stream(bp.sidx[p], sbuf + ft.dst_off[p], ft.dst_off[p], true);
+                            }
+                        } else {
+                            const HxLzBlockOutput& lo = lz_outs_ptr[ft.ib];
+                            const uint8_t* srcs[4] = {
+                                lo.literals.data(), lo.ll_codes.data(), lo.ml_codes.data(), lo.of_codes.data()
+                            };
+                            for (int s = 0; s < 4; ++s) {
+                                if (ft.len[s] > 0u) {
+                                    encode_one_stream(bp.sidx[s], srcs[s], ft.dst_off[s], false);
+                                }
+                            }
+                            if (ft.extra_len > 0u) {
+                                memcpy(extra_dst_base + ft.extra_off, lo.extra_bits.data(), ft.extra_len);
+                            }
+                        }
+                    });
+                } else {
+                    // 並列ストリーム集約 (GPU パス / 少ブロック・多タイル CPU パス)
+                    dispatch_apply(n_fill, par_q, ^(size_t idx) {
+                        const BlockFillTask& ft = ft_ptr[idx];
+                        if (ft.kind == 0u) {
+                            const uint8_t* src = in_data + batch_off + (size_t)ft.ib * HX_BLOCK_SIZE;
+                            if (ft.xform_id == HX_XFORM_SHUFFLE2 && ft.n_planes == 2u) {
+                                hx_neon_shuffle2_planes(src, ft.raw_size, sbuf + ft.dst_off[0], sbuf + ft.dst_off[1]);
+                            } else if (ft.xform_id == HX_XFORM_SHUFFLE4 && ft.n_planes == 4u) {
+                                hx_neon_shuffle4_planes(src, ft.raw_size,
+                                                        sbuf + ft.dst_off[0], sbuf + ft.dst_off[1],
+                                                        sbuf + ft.dst_off[2], sbuf + ft.dst_off[3]);
+                            } else if (ft.xform_id != HX_XFORM_NONE) {
+                                hx_neon_transform_forward(src, sbuf + ft.dst_off[0], ft.raw_size, ft.xform_id);
+                            } else {
+                                memcpy(sbuf + ft.dst_off[0], src, ft.raw_size);
+                            }
+                        } else {
+                            const HxLzBlockOutput& lo = lz_outs_ptr[ft.ib];
+                            if (ft.len[0] > 0u) memcpy(sbuf + ft.dst_off[0], lo.literals.data(), ft.len[0]);
+                            if (ft.len[1] > 0u) memcpy(sbuf + ft.dst_off[1], lo.ll_codes.data(), ft.len[1]);
+                            if (ft.len[2] > 0u) memcpy(sbuf + ft.dst_off[2], lo.ml_codes.data(), ft.len[2]);
+                            if (ft.len[3] > 0u) memcpy(sbuf + ft.dst_off[3], lo.of_codes.data(), ft.len[3]);
+                            if (ft.extra_len > 0u) memcpy(extra_dst_base + ft.extra_off, lo.extra_bits.data(), ft.extra_len);
+                        }
+                    });
+
+                    if (use_gpu) {
+                        memcpy(slot.buf_sjobs.contents, local_jobs, (size_t)n_streams * sizeof(HxRansStreamJob));
+                        slot.used_gpu = true;
+                        dispatch_semaphore_t gsem = slot.gpu_done_sem;
+
+                        @autoreleasepool {
+                            id<MTLCommandBuffer> cb = [cq commandBuffer];
+                            {
+                                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                                [enc setComputePipelineState:pso_rans_build];
+                                [enc setBuffer:slot.buf_streams offset:0 atIndex:0];
+                                [enc setBuffer:slot.buf_sjobs   offset:0 atIndex:1];
+                                [enc setBuffer:slot.buf_enc_sym offset:0 atIndex:2];
+                                [enc dispatchThreadgroups:MTLSizeMake(n_streams, 1, 1)
+                                     threadsPerThreadgroup:MTLSizeMake(HX_TG_SIZE, 1, 1)];
+                                [enc endEncoding];
+                            }
+                            {
+                                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                                [enc setComputePipelineState:pso_rans_enc];
+                                [enc setBuffer:slot.buf_streams offset:0 atIndex:0];
+                                [enc setBuffer:slot.buf_sjobs   offset:0 atIndex:1];
+                                [enc setBuffer:slot.buf_enc_sym offset:0 atIndex:2];
+                                [enc setBuffer:slot.buf_words   offset:0 atIndex:3];
+                                [enc setBuffer:slot.buf_fstates offset:0 atIndex:4];
+                                [enc setBuffer:slot.buf_tmeta   offset:0 atIndex:5];
+                                [enc dispatchThreadgroups:MTLSizeMake(n_streams, 1, 1)
+                                     threadsPerThreadgroup:MTLSizeMake(HX_TG_SIZE, 1, 1)];
+                                [enc endEncoding];
+                            }
+                            [cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+                                if (completed.error) {
+                                    fprintf(stderr, "[ERR] GPU batch rANS error: %s\n",
+                                            completed.error.localizedDescription.UTF8String);
+                                    pipe_failed = true;
+                                }
+                                dispatch_semaphore_signal(gsem);
+                            }];
+                            [cb commit]; // 非同期投入! CPU は即座に次スロットへ!
+                        }
+                    } else {
+                        // CPU 全コア ブランチレス 32-way rANS (GPU とビット完全一致・Metal 起動遅延 0ms!)
+                        HxRansStreamJob* cj   = (HxRansStreamJob*)slot.cpu_sjobs.data();
+                        Rans32EncSym*    csym = (Rans32EncSym*)slot.cpu_enc_sym.data();
+                        uint16_t*        cw   = (uint16_t*)slot.cpu_words.data();
+                        uint32_t*        cfs  = (uint32_t*)slot.cpu_fstates.data();
+                        Rans32TileMeta*  ctm  = (Rans32TileMeta*)slot.cpu_tmeta.data();
+                        memcpy(cj, local_jobs, (size_t)n_streams * sizeof(HxRansStreamJob));
+
+                        if (n_tiles > n_streams && n_streams < 64u) {
+                            struct TileTask { uint16_t si; uint16_t local_t; };
+                            TileTask ttasks[MAX_TILES_MB];
+                            for (uint32_t si = 0u; si < n_streams; ++si) {
+                                for (uint32_t t = 0u; t < cj[si].num_tiles; ++t) {
+                                    ttasks[cj[si].first_tile_idx + t] = { (uint16_t)si, (uint16_t)t };
+                                }
+                            }
+                            std::vector<Rans32CpuFastSym> fast_syms((size_t)n_streams * HX_N_SYMBOLS);
+                            Rans32CpuFastSym* fs_pool = fast_syms.data();
+                            dispatch_apply(n_streams, par_q, ^(size_t si) {
+                                HxRansStreamJob& sj = cj[si];
+                                Rans32BlockMeta bm;
+                                Rans32EncSym* my_sym = csym + si * HX_N_SYMBOLS;
+                                rans32_cpu_build_tables_fast(sbuf + sj.data_offset, sj.raw_size, my_sym, &bm);
+                                sj.mode      = bm.mode;
+                                sj.rle_byte  = bm.rle_byte;
+                                sj.n_nonzero = bm.n_nonzero;
+                                if (bm.mode == HX_SUB_RANS) {
+                                    rans32_build_fast_enc_sym(my_sym, fs_pool + si * HX_N_SYMBOLS);
+                                }
+                            });
+                            const TileTask* tt_ptr = ttasks;
+                            dispatch_apply(n_tiles, par_q, ^(size_t tgid) {
+                                uint32_t si = tt_ptr[tgid].si;
+                                uint32_t t  = tt_ptr[tgid].local_t;
+                                const HxRansStreamJob& sj = cj[si];
+                                uint32_t loff = t * HX_TILE_SIZE;
+                                uint32_t tlen = std::min(HX_TILE_SIZE, sj.raw_size - loff);
+                                if (sj.mode == HX_SUB_RLE) {
+                                    ctm[tgid] = { HX_SUB_RLE, sj.rle_byte, tlen, 0u };
+                                } else if (sj.mode == HX_SUB_RAW || tlen < HX_MIN_RANS_LEN) {
+                                    ctm[tgid] = { HX_SUB_RAW, 0u, tlen, tlen };
+                                } else {
+                                    rans32_encode_tile_fast_with_table(sbuf + sj.data_offset + loff, tlen,
+                                                                       fs_pool + (size_t)si * HX_N_SYMBOLS,
+                                                                       cw + (size_t)tgid * HX_TILE_MAX_WORDS,
+                                                                       cfs + (size_t)tgid * HX_LANES,
+                                                                       &ctm[tgid]);
+                                }
+                            });
+                        } else {
+                            dispatch_apply(n_streams, par_q, ^(size_t si) {
+                                HxRansStreamJob& sj = cj[si];
+                                const uint8_t* sdata = sbuf + sj.data_offset;
+                                Rans32EncSym*  my_sym = csym + si * HX_N_SYMBOLS;
+                                Rans32BlockMeta bm;
+                                rans32_cpu_build_tables_fast(sdata, sj.raw_size, my_sym, &bm);
+                                sj.mode      = bm.mode;
+                                sj.rle_byte  = bm.rle_byte;
+                                sj.n_nonzero = bm.n_nonzero;
+
+                                Rans32CpuFastSym fsym[HX_N_SYMBOLS];
+                                if (bm.mode == HX_SUB_RANS) {
+                                    rans32_build_fast_enc_sym(my_sym, fsym);
+                                }
+                                for (uint32_t t = 0u; t < sj.num_tiles; ++t) {
+                                    uint32_t tgid = sj.first_tile_idx + t;
+                                    uint32_t loff = t * HX_TILE_SIZE;
+                                    uint32_t tlen = std::min(HX_TILE_SIZE, sj.raw_size - loff);
+                                    if (bm.mode == HX_SUB_RLE) {
+                                        ctm[tgid] = { HX_SUB_RLE, bm.rle_byte, tlen, 0u };
+                                    } else if (bm.mode == HX_SUB_RAW || tlen < HX_MIN_RANS_LEN) {
+                                        ctm[tgid] = { HX_SUB_RAW, 0u, tlen, tlen };
+                                    } else {
+                                        rans32_encode_tile_fast_with_table(sdata + loff, tlen, fsym,
+                                                                           cw + (size_t)tgid * HX_TILE_MAX_WORDS,
+                                                                           cfs + (size_t)tgid * HX_LANES,
+                                                                           &ctm[tgid]);
+                                    }
+                                }
+                            });
+                        }
                     }
                 }
             }
@@ -918,9 +1028,11 @@ public:
                         batch_total += (uint32_t)sizeof(HxBlockHeader) + pi.payload_sz;
                     }
 
-                    // 2) 最終出力先ポインタを 1 回だけ確保 (out_vec 時は中間コピー完全ゼロ!)
+                    // 2) 最終出力先ポインタを 1 回だけ確保 (raw_dst / out_vec 時は中間コピー完全ゼロ!)
                     uint8_t* dst_base = nullptr;
-                    if (out_vec) {
+                    if (raw_dst) {
+                        dst_base = raw_dst + write_cursor;
+                    } else if (out_vec) {
                         size_t old_sz = out_vec->size();
                         out_vec->resize(old_sz + batch_total);
                         dst_base = out_vec->data() + old_sz;
@@ -1059,7 +1171,11 @@ public:
         if (pipe_failed) return false;
 
         // シークテーブルを先頭 (file_base_off + sizeof(hdr)) へ書き戻し、末尾へ戻す
-        if (out_vec) {
+        if (raw_dst) {
+            if (num_blocks > 0u) {
+                memcpy(raw_dst + sizeof(hdr), block_offsets.data(), (size_t)num_blocks * sizeof(uint64_t));
+            }
+        } else if (out_vec) {
             memcpy(out_vec->data() + sizeof(hdr), block_offsets.data(), (size_t)num_blocks * sizeof(uint64_t));
         } else if (out_file) {
             if (fseeko(out_file, file_base_off + (off_t)sizeof(hdr), SEEK_SET) != 0) return false;
@@ -1069,10 +1185,16 @@ public:
         if (out_written_bytes) *out_written_bytes = write_cursor;
         if (out_raw_crc)       *out_raw_crc       = raw_acc_crc;
         if (out_stream_crc) {
-            std::vector<uint8_t> hbuf(header_total);
-            memcpy(hbuf.data(), &hdr, sizeof(hdr));
-            if (num_blocks > 0u) memcpy(hbuf.data() + sizeof(hdr), block_offsets.data(), (size_t)num_blocks * sizeof(uint64_t));
-            *out_stream_crc = hx_crc32c(hbuf.data(), header_total) ^ payload_crc;
+            if (raw_dst) {
+                *out_stream_crc = hx_crc32c(raw_dst, header_total) ^ payload_crc;
+            } else if (out_vec) {
+                *out_stream_crc = hx_crc32c(out_vec->data(), header_total) ^ payload_crc;
+            } else {
+                std::vector<uint8_t> hbuf(header_total);
+                memcpy(hbuf.data(), &hdr, sizeof(hdr));
+                if (num_blocks > 0u) memcpy(hbuf.data() + sizeof(hdr), block_offsets.data(), (size_t)num_blocks * sizeof(uint64_t));
+                *out_stream_crc = hx_crc32c(hbuf.data(), header_total) ^ payload_crc;
+            }
         }
 
         st.total_s = CACurrentMediaTime() - t_all0;

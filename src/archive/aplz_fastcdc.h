@@ -131,7 +131,7 @@ static inline AszChunkKey asz_fingerprint_chunk(const uint8_t* __restrict data, 
     return { lo, hi, len, final_crc };
 }
 
-// ─── 単一チャンク切り出し (4 バイト展開 Normalized FastCDC — ビット完全一致) ────
+// ─── 単一チャンク切り出し (8 バイト並列加算木 Normalized FastCDC — ビット完全一致) ─
 static inline uint32_t asz_fastcdc_next_cut(const uint8_t* __restrict data, size_t rem_len) {
     if (rem_len <= ASZ_CDC_MIN_SIZE) return (uint32_t)rem_len;
 
@@ -142,61 +142,100 @@ static inline uint32_t asz_fastcdc_next_cut(const uint8_t* __restrict data, size
     uint64_t fp = 0ULL;
     uint32_t i  = ASZ_CDC_MIN_SIZE;
 
-    // 厳格マスク区間 [16 KiB, 64 KiB) — 32-bit 一括ロード + 並列加算木 (ループ依存 1 命令・ビット完全一致!)
-    // 恒等式 (mod 2^64): ((((fp<<1)+g0)<<1)+g1)<<2 + ((g2<<1)+g3) == (fp<<4) + (((g0<<1)+g1)<<2) + ((g2<<1)+g3)
-    for (; i + 4u <= norm_lim; i += 4u) {
-        uint32_t w;
-        memcpy(&w, data + i, 4u);
-        uint64_t g0  = gear[ w         & 0xFFu];
+    // 厳格マスク区間 [16 KiB, 64 KiB) — 64-bit 一括ロード + 8 バイト並列加算木 (ループ依存 1 命令・ビット完全一致!)
+    for (; i + 8u <= norm_lim; i += 8u) {
+        uint64_t w;
+        memcpy(&w, data + i, 8u);
+        uint64_t g0  = gear[(w >>  0u) & 0xFFu];
         uint64_t g1  = gear[(w >>  8u) & 0xFFu];
         uint64_t g2  = gear[(w >> 16u) & 0xFFu];
         uint64_t g3  = gear[(w >> 24u) & 0xFFu];
+        uint64_t g4  = gear[(w >> 32u) & 0xFFu];
+        uint64_t g5  = gear[(w >> 40u) & 0xFFu];
+        uint64_t g6  = gear[(w >> 48u) & 0xFFu];
+        uint64_t g7  = gear[(w >> 56u) & 0xFFu];
+
         uint64_t t01 = (g0 << 1u) + g1;
         uint64_t t23 = (g2 << 1u) + g3;
-        uint64_t fp1 = (fp << 1u) + g0;
-        uint64_t fp2 = (fp << 2u) + t01;
+        uint64_t t45 = (g4 << 1u) + g5;
+        uint64_t t67 = (g6 << 1u) + g7;
+        uint64_t t03 = (t01 << 2u) + t23;
+        uint64_t t47 = (t45 << 2u) + t67;
+
+        uint64_t fp1 = (fp  << 1u) + g0;
+        uint64_t fp2 = (fp  << 2u) + t01;
         uint64_t fp3 = (fp2 << 1u) + g2;
-        uint64_t fp4 = (fp << 4u) + ((t01 << 2u) + t23);
-        if (__builtin_expect(((fp1 & ASZ_CDC_MASK_S) == 0ULL) |
-                             ((fp2 & ASZ_CDC_MASK_S) == 0ULL) |
-                             ((fp3 & ASZ_CDC_MASK_S) == 0ULL) |
-                             ((fp4 & ASZ_CDC_MASK_S) == 0ULL), 0)) {
+        uint64_t fp4 = (fp  << 4u) + t03;
+        uint64_t fp5 = (fp4 << 1u) + g4;
+        uint64_t fp6 = (fp4 << 2u) + t45;
+        uint64_t fp7 = (fp6 << 1u) + g6;
+        uint64_t fp8 = (fp  << 8u) + ((t03 << 4u) + t47);
+
+        if (__builtin_expect(
+                ((fp1 & ASZ_CDC_MASK_S) == 0ULL) | ((fp2 & ASZ_CDC_MASK_S) == 0ULL) |
+                ((fp3 & ASZ_CDC_MASK_S) == 0ULL) | ((fp4 & ASZ_CDC_MASK_S) == 0ULL) |
+                ((fp5 & ASZ_CDC_MASK_S) == 0ULL) | ((fp6 & ASZ_CDC_MASK_S) == 0ULL) |
+                ((fp7 & ASZ_CDC_MASK_S) == 0ULL) | ((fp8 & ASZ_CDC_MASK_S) == 0ULL), 0)) {
             if ((fp1 & ASZ_CDC_MASK_S) == 0ULL) return i + 1u;
             if ((fp2 & ASZ_CDC_MASK_S) == 0ULL) return i + 2u;
             if ((fp3 & ASZ_CDC_MASK_S) == 0ULL) return i + 3u;
-            return i + 4u;
+            if ((fp4 & ASZ_CDC_MASK_S) == 0ULL) return i + 4u;
+            if ((fp5 & ASZ_CDC_MASK_S) == 0ULL) return i + 5u;
+            if ((fp6 & ASZ_CDC_MASK_S) == 0ULL) return i + 6u;
+            if ((fp7 & ASZ_CDC_MASK_S) == 0ULL) return i + 7u;
+            return i + 8u;
         }
-        fp = fp4;
+        fp = fp8;
     }
     for (; i < norm_lim; ++i) {
         fp = (fp << 1u) + gear[data[i]];
         if (__builtin_expect((fp & ASZ_CDC_MASK_S) == 0ULL, 0)) return i + 1u;
     }
 
-    // 緩和マスク区間 [64 KiB, 256 KiB) — 32-bit 一括ロード + 並列加算木
-    for (; i + 4u <= max_lim; i += 4u) {
-        uint32_t w;
-        memcpy(&w, data + i, 4u);
-        uint64_t g0  = gear[ w         & 0xFFu];
+    // 緩和マスク区間 [64 KiB, 256 KiB) — 64-bit 一括ロード + 8 バイト並列加算木
+    for (; i + 8u <= max_lim; i += 8u) {
+        uint64_t w;
+        memcpy(&w, data + i, 8u);
+        uint64_t g0  = gear[(w >>  0u) & 0xFFu];
         uint64_t g1  = gear[(w >>  8u) & 0xFFu];
         uint64_t g2  = gear[(w >> 16u) & 0xFFu];
         uint64_t g3  = gear[(w >> 24u) & 0xFFu];
+        uint64_t g4  = gear[(w >> 32u) & 0xFFu];
+        uint64_t g5  = gear[(w >> 40u) & 0xFFu];
+        uint64_t g6  = gear[(w >> 48u) & 0xFFu];
+        uint64_t g7  = gear[(w >> 56u) & 0xFFu];
+
         uint64_t t01 = (g0 << 1u) + g1;
         uint64_t t23 = (g2 << 1u) + g3;
-        uint64_t fp1 = (fp << 1u) + g0;
-        uint64_t fp2 = (fp << 2u) + t01;
+        uint64_t t45 = (g4 << 1u) + g5;
+        uint64_t t67 = (g6 << 1u) + g7;
+        uint64_t t03 = (t01 << 2u) + t23;
+        uint64_t t47 = (t45 << 2u) + t67;
+
+        uint64_t fp1 = (fp  << 1u) + g0;
+        uint64_t fp2 = (fp  << 2u) + t01;
         uint64_t fp3 = (fp2 << 1u) + g2;
-        uint64_t fp4 = (fp << 4u) + ((t01 << 2u) + t23);
-        if (__builtin_expect(((fp1 & ASZ_CDC_MASK_L) == 0ULL) |
-                             ((fp2 & ASZ_CDC_MASK_L) == 0ULL) |
-                             ((fp3 & ASZ_CDC_MASK_L) == 0ULL) |
-                             ((fp4 & ASZ_CDC_MASK_L) == 0ULL), 0)) {
+        uint64_t fp4 = (fp  << 4u) + t03;
+        uint64_t fp5 = (fp4 << 1u) + g4;
+        uint64_t fp6 = (fp4 << 2u) + t45;
+        uint64_t fp7 = (fp6 << 1u) + g6;
+        uint64_t fp8 = (fp  << 8u) + ((t03 << 4u) + t47);
+
+        if (__builtin_expect(
+                ((fp1 & ASZ_CDC_MASK_L) == 0ULL) | ((fp2 & ASZ_CDC_MASK_L) == 0ULL) |
+                ((fp3 & ASZ_CDC_MASK_L) == 0ULL) | ((fp4 & ASZ_CDC_MASK_L) == 0ULL) |
+                ((fp5 & ASZ_CDC_MASK_L) == 0ULL) | ((fp6 & ASZ_CDC_MASK_L) == 0ULL) |
+                ((fp7 & ASZ_CDC_MASK_L) == 0ULL) | ((fp8 & ASZ_CDC_MASK_L) == 0ULL), 0)) {
             if ((fp1 & ASZ_CDC_MASK_L) == 0ULL) return i + 1u;
             if ((fp2 & ASZ_CDC_MASK_L) == 0ULL) return i + 2u;
             if ((fp3 & ASZ_CDC_MASK_L) == 0ULL) return i + 3u;
-            return i + 4u;
+            if ((fp4 & ASZ_CDC_MASK_L) == 0ULL) return i + 4u;
+            if ((fp5 & ASZ_CDC_MASK_L) == 0ULL) return i + 5u;
+            if ((fp6 & ASZ_CDC_MASK_L) == 0ULL) return i + 6u;
+            if ((fp7 & ASZ_CDC_MASK_L) == 0ULL) return i + 7u;
+            return i + 8u;
         }
-        fp = fp4;
+        fp = fp8;
     }
     for (; i < max_lim; ++i) {
         fp = (fp << 1u) + gear[data[i]];

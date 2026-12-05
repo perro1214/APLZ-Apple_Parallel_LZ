@@ -37,7 +37,13 @@ struct HxRawBuf {
     void ensure(size_t need) {
         if (cap < need) {
             free(ptr);
-            ptr = (uint8_t*)malloc(need);
+            ptr = nullptr;
+            if (need >= 65536u) {
+                void* p = nullptr;
+                if (posix_memalign(&p, 16384u, need) == 0) ptr = (uint8_t*)p;
+            } else {
+                ptr = (uint8_t*)malloc(need);
+            }
             cap = ptr ? need : 0u;
         }
     }
@@ -271,6 +277,7 @@ struct HxProbeResult {
     uint8_t codec_hint;     // HX_CODEC_RAW / RLE / RANS_ONLY / LZ_RANS
     uint8_t rle_byte;
     uint8_t plane_raw_mask; // RANS_ONLY 時の高エントロピー・プレーン RAW バイパスビットマスク
+    uint8_t high_entropy;   // 1: LZ 失敗時に RANS_ONLY へ回さず即 RAW へバイパス (H > 7.60)
 };
 
 static inline const float* hx_get_nlog2n_table() {
@@ -296,7 +303,7 @@ static inline float hx_calc_entropy_fast(const uint32_t* cnt, uint32_t n, const 
 }
 
 static inline HxProbeResult hx_probe_block(const uint8_t* data, uint32_t len) {
-    HxProbeResult res = { HX_XFORM_NONE, HX_CODEC_LZ_RANS, 0u, 0u };
+    HxProbeResult res = { HX_XFORM_NONE, HX_CODEC_LZ_RANS, 0u, 0u, 0u };
     if (len < 64u) {
         res.codec_hint = HX_CODEC_RAW;
         return res;
@@ -385,6 +392,7 @@ static inline HxProbeResult hx_probe_block(const uint8_t* data, uint32_t len) {
 
     const float* tbl = hx_get_nlog2n_table();
     float h_all  = hx_calc_entropy_fast(cnt_all, sample_len, tbl);
+    res.high_entropy = (h_all > 7.60f) ? 1u : 0u;
     float h_s2_0 = hx_calc_entropy_fast(cnt_s2[0], sample_len >> 1u, tbl);
     float h_s2_1 = hx_calc_entropy_fast(cnt_s2[1], sample_len >> 1u, tbl);
     float h_s2   = 0.5f * (h_s2_0 + h_s2_1);
