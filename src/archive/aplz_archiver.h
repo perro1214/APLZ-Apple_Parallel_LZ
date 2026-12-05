@@ -551,7 +551,7 @@ public:
         if (fd_ >= 0) return true;
         fd_ = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd_ < 0) return false;
-        buf_cap_     = 48u * 1024u * 1024u;
+        buf_cap_     = 52u * 1024u * 1024u;
         use_nocache_ = true;
 #if defined(__APPLE__) && defined(F_NOCACHE)
         (void)fcntl(fd_, F_NOCACHE, 1);
@@ -611,7 +611,7 @@ public:
             (void)fcntl(fd_, F_NOCACHE, 1);
 #endif
         } else if (est_raw_bytes >= 16ull * 1024ull * 1024ull) {
-            buf_cap_     = 8u * 1024u * 1024u;
+            buf_cap_     = 24u * 1024u * 1024u;
             use_nocache_ = false;
         } else {
             size_t want = (size_t)std::min((uint64_t)(1024u * 1024u), est_raw_bytes + 65536ull);
@@ -734,8 +734,83 @@ public:
     }
 };
 
+// ─── バイト予算制 Pack LRU キャッシュ (最大 16 スロット / 160 MiB 上限でクロス・パック再復号を防止) ─
+struct AszPackLruCache {
+    static const int    MAX_SLOTS    = 16;
+    static const size_t BUDGET_BYTES = 160ull * 1024ull * 1024ull;
+    struct Slot {
+        uint32_t             pack_id = UINT32_MAX;
+        uint64_t             lru_ts  = 0u;
+        std::vector<uint8_t> data;
+    };
+    Slot     slots[MAX_SLOTS];
+    uint64_t clock      = 0u;
+    size_t   used_bytes = 0u;
+
+    const std::vector<uint8_t>* find(uint32_t pid) noexcept {
+        for (int k = 0; k < MAX_SLOTS; ++k) {
+            if (slots[k].pack_id == pid) {
+                slots[k].lru_ts = ++clock;
+                return &slots[k].data;
+            }
+        }
+        return nullptr;
+    }
+
+    bool contains(uint32_t pid) const noexcept {
+        for (int k = 0; k < MAX_SLOTS; ++k) {
+            if (slots[k].pack_id == pid) return true;
+        }
+        return false;
+    }
+
+    int prepare_slot(size_t incoming_bytes) {
+        while (used_bytes + incoming_bytes > BUDGET_BYTES) {
+            int lru = -1;
+            for (int k = 0; k < MAX_SLOTS; ++k) {
+                if (slots[k].pack_id != UINT32_MAX &&
+                    (lru < 0 || slots[k].lru_ts < slots[lru].lru_ts)) {
+                    lru = k;
+                }
+            }
+            if (lru < 0) break;
+            used_bytes -= slots[lru].data.size();
+            slots[lru].pack_id = UINT32_MAX;
+            slots[lru].lru_ts  = 0u;
+            std::vector<uint8_t>().swap(slots[lru].data);
+        }
+        int victim = 0;
+        for (int k = 0; k < MAX_SLOTS; ++k) {
+            if (slots[k].pack_id == UINT32_MAX) return k;
+            if (slots[k].lru_ts < slots[victim].lru_ts) victim = k;
+        }
+        used_bytes -= slots[victim].data.size();
+        slots[victim].pack_id = UINT32_MAX;
+        slots[victim].lru_ts  = 0u;
+        return victim;
+    }
+
+    void commit_slot(int idx, uint32_t pid) noexcept {
+        slots[idx].pack_id = pid;
+        slots[idx].lru_ts  = ++clock;
+        used_bytes += slots[idx].data.size();
+    }
+};
+
 // ─── Phase 3 `.asz` アーカイバクラス ────────────────────────────────────────────
 class AszArchiver {
+    static void maybe_warmup_gpu_decode(HeteroEngine& eng, const AszParsedDir& dir) {
+        if (dir.dhdr.total_raw_bytes < 128ull * 1024ull * 1024ull) return;
+        uint32_t max_pk = 0u;
+        for (const auto& pk : dir.packs) {
+            if (pk.raw_size > max_pk) max_pk = pk.raw_size;
+        }
+        // 大型パック (>= 64 MiB, 例: --no-dedup 256 MiB ストリーム) のみ GPU デコードを非同期起動 (3.2 ms で 10〜12 GB/s!)
+        if (max_pk >= 64u * 1024u * 1024u) {
+            eng.warmup_gpu_decode_async();
+        }
+    }
+
 public:
     HeteroEngine eng;
     std::string  last_error;
@@ -2105,7 +2180,7 @@ public:
                             entries[idx].file_crc32c = file_crc;
                             entries[idx].num_extents = (uint32_t)extents.size() - entries[idx].first_extent;
                         }
-                        if (span_len >= min_zc) {
+                        if (span_len >= min_zc || (pbuf_used == 0u && b + 1u == n_batches && span_len > 0u)) {
                             if (!flush_b1_span()) { dispatch_group_wait(b1_all_grp, DISPATCH_TIME_FOREVER); return abort_out(); }
                         } else if (span_len > 0u) {
                             mat_b1_span();
@@ -2581,7 +2656,8 @@ public:
                                 entries[idx].file_crc32c = cur_crc;
                                 const uint32_t min_zero_copy = (cls == ASZ_CLASS_MEDIA_COMP)
                                     ? (4u * 1024u * 1024u) : (8u * 1024u * 1024u);
-                                if (span_len >= min_zero_copy || huge_idxs.size() == 1u) {
+                                if (span_len >= min_zero_copy || huge_idxs.size() == 1u ||
+                                    (pbuf_used == 0u && w + 1u == n_wins && fk + 1u == wp.spans.size() && span_len > 0u)) {
                                     if (!flush_span()) { dispatch_group_wait(b2_all_grp, DISPATCH_TIME_FOREVER); return abort_out(); }
                                 } else if (span_len > 0u) {
                                     mat_span();
@@ -2905,45 +2981,30 @@ public:
         umask(cur_umask);
 
         dispatch_queue_t par_q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+        if (!use_partial) maybe_warmup_gpu_decode(eng, dir);
 
-        // フル展開用 6 スロット Pack LRU キャッシュ (多世代・クロスファイル重複参照のキャッシュミスを激減!)
-        struct PackCacheSlot {
-            uint32_t             pack_id = UINT32_MAX;
-            uint64_t             lru_ts  = 0u;
-            std::vector<uint8_t> data;
-        };
-        static const int PACK_CACHE_SLOTS = 6;
-        PackCacheSlot cache[PACK_CACHE_SLOTS];
-        uint64_t lru_clock = 0u;
+        // フル展開用バイト予算制 Pack LRU キャッシュ (最大 16 スロット / 160 MiB 上限でクロス・パック再復号を激減!)
+        AszPackLruCache cache;
 
         auto get_decoded_pack = [&](uint32_t pid) -> const std::vector<uint8_t>* {
-            for (int k = 0; k < PACK_CACHE_SLOTS; ++k) {
-                if (cache[k].pack_id == pid) {
-                    cache[k].lru_ts = ++lru_clock;
-                    return &cache[k].data;
-                }
-            }
-            int victim = 0;
-            for (int k = 1; k < PACK_CACHE_SLOTS; ++k) {
-                if (cache[k].lru_ts < cache[victim].lru_ts) victim = k;
-            }
+            if (const auto* hit = cache.find(pid)) return hit;
             const AszPackDesc& pk = dir.packs[pid];
+            int victim = cache.prepare_slot(pk.raw_size);
             if (pk.comp_size >= 1024u * 1024u) hx_advise_read_fd(fd, pk.file_offset, pk.comp_size);
             const uint8_t* pbytes = mapped + pk.file_offset;
             if (!asz_verify_pack_stream_crc(pbytes, (size_t)pk.comp_size, pk.pack_crc32c)) {
                 last_error = "Pack CRC32C mismatch (corrupted archive)";
                 return nullptr;
             }
-            if (!eng.decompress(pbytes, (size_t)pk.comp_size, cache[victim].data) ||
-                cache[victim].data.size() != pk.raw_size) {
+            if (!eng.decompress(pbytes, (size_t)pk.comp_size, cache.slots[victim].data) ||
+                cache.slots[victim].data.size() != pk.raw_size) {
                 last_error = "Pack decompression failed";
                 return nullptr;
             }
-            cache[victim].pack_id = pid;
-            cache[victim].lru_ts  = ++lru_clock;
+            cache.commit_slot(victim, pid);
             stats.packs_decoded++;
             stats.blocks_decoded += (pk.raw_size + HX_BLOCK_SIZE - 1u) / HX_BLOCK_SIZE;
-            return &cache[victim].data;
+            return &cache.slots[victim].data;
         };
 
         // 各 Pack への選択済み Extent 参照数を集計 (非共有大パックのゼロバッファ直展開判定に使用)
@@ -3192,8 +3253,7 @@ public:
                     const uint32_t       pid = ch0.pack_id;
                     const AszPackDesc&   pk  = dir.packs[pid];
 
-                    bool cached = false;
-                    for (int k = 0; k < PACK_CACHE_SLOTS; ++k) { if (cache[k].pack_id == pid) { cached = true; break; } }
+                    bool cached = cache.contains(pid);
                     if (!cached && ch0.offset_in_pack == 0u && ex0.offset_in_chunk == 0u &&
                         pk.raw_size >= 1024u * 1024u) {
                         uint32_t expect_off = 0u;
@@ -3343,6 +3403,7 @@ public:
         FILE* fout = fdopen(ofd, "wb");
         if (!fout) { close(ofd); unlink(out_file.c_str()); munmap(m, sz); close(fd); last_error = "fdopen failed: " + out_file; return false; }
         setvbuf(fout, nullptr, _IONBF, 0);
+        maybe_warmup_gpu_decode(eng, dir);
 
         AszExtractStats stats;
         struct PackCacheSlot { uint32_t pack_id = UINT32_MAX; uint64_t lru_ts = 0u; std::vector<uint8_t> data; };
@@ -3486,11 +3547,9 @@ public:
         }
 
         dispatch_queue_t par_q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+        maybe_warmup_gpu_decode(eng, dir);
         AszExtractStats stats;
-        struct PackCacheSlot { uint32_t pack_id = UINT32_MAX; uint64_t lru_ts = 0u; std::vector<uint8_t> data; };
-        static const int VFY_CACHE_SLOTS = 6;
-        PackCacheSlot cache[VFY_CACHE_SLOTS];
-        uint64_t lru_clock = 0u;
+        AszPackLruCache cache;
         std::vector<uint8_t> pack_verified(dir.packs.size(), 0u);
         std::vector<uint32_t> pack_ext_refs(dir.packs.size(), 0u);
         for (const auto& en : dir.entries) {
@@ -3501,29 +3560,23 @@ public:
         }
 
         auto get_pack = [&](uint32_t pid) -> const std::vector<uint8_t>* {
-            for (int k = 0; k < VFY_CACHE_SLOTS; ++k) {
-                if (cache[k].pack_id == pid) { cache[k].lru_ts = ++lru_clock; return &cache[k].data; }
-            }
-            int victim = 0;
-            for (int k = 1; k < VFY_CACHE_SLOTS; ++k) {
-                if (cache[k].lru_ts < cache[victim].lru_ts) victim = k;
-            }
+            if (const auto* hit = cache.find(pid)) return hit;
             const AszPackDesc& pk = dir.packs[pid];
+            int victim = cache.prepare_slot(pk.raw_size);
             if (pk.comp_size >= 1024u * 1024u) hx_advise_read_fd(fd, pk.file_offset, pk.comp_size);
             const uint8_t* pb = mapped + pk.file_offset;
             if (!asz_verify_pack_stream_crc(pb, (size_t)pk.comp_size, pk.pack_crc32c)) {
                 last_error = "Pack CRC32C mismatch"; return nullptr;
             }
-            if (!eng.decompress(pb, (size_t)pk.comp_size, cache[victim].data) ||
-                cache[victim].data.size() != pk.raw_size) {
+            if (!eng.decompress(pb, (size_t)pk.comp_size, cache.slots[victim].data) ||
+                cache.slots[victim].data.size() != pk.raw_size) {
                 last_error = "Pack decode failed"; return nullptr;
             }
-            cache[victim].pack_id = pid;
-            cache[victim].lru_ts  = ++lru_clock;
-            pack_verified[pid]    = 1u;
+            cache.commit_slot(victim, pid);
+            pack_verified[pid] = 1u;
             stats.packs_decoded++;
             stats.blocks_decoded += (pk.raw_size + HX_BLOCK_SIZE - 1u) / HX_BLOCK_SIZE;
-            return &cache[victim].data;
+            return &cache.slots[victim].data;
         };
 
         // Pack 順にエントリを検証し、各 Pack の復号回数を最小化 (LRU スラッシング完全防止)
@@ -3555,8 +3608,7 @@ public:
                 const AszPackDesc&   pk  = dir.packs[pid];
 
                 // 非共有の単一フルチャンク Pack はゼロメモリ確保のストリーミング検証!
-                bool cached = false;
-                for (int k = 0; k < VFY_CACHE_SLOTS; ++k) { if (cache[k].pack_id == pid) { cached = true; break; } }
+                bool cached = cache.contains(pid);
                 if (!cached && pack_ext_refs[pid] == 1u &&
                     ch0.offset_in_pack == 0u && ex0.offset_in_chunk == 0u &&
                     ex0.length == pk.raw_size && ch0.raw_size == pk.raw_size &&

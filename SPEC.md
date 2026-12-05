@@ -162,7 +162,8 @@ Slot N   (Write Queue):[厳密順序保証・適応並列ゼロ中間コピー�
 - **Zero-Cold-Start Hybrid ポリシー**:
   - 入力 `< 384 MiB`（`HYBRID_GPU_MIN_BYTES` 未満）かつ Metal 未初期化時: Metal を起動せず、**CPU 全コア L1D 融合 1 パス・ブランチレス 32-way rANS**（`rans32_encode_tile_fast`、64-bit 1 乗算 4-way ILP）で 0 ms 起動遅延のまま処理する。`n_tiles > n_streams && n_streams < 64` の場合はタイル単位並列に自動切替し、`compress_core` の直接出力モード（`out_direct`）により Stage 5 から `AszAlignedWriter` スロットへ中間コピーゼロで直接パッキングする。
   - 入力 `>= 384 MiB` 時: 先頭スロットを CPU rANS で即座に処理開始しつつバックグラウンドスレッド（`warmup_gpu_encode_async()`、`QOS_CLASS_USER_INITIATED`）で非同期 Metal 初期化を進め、完了したスロットから自動的に Metal GPU バッチ（`hx_rans_batch_build` + `hx_rans_batch_encode`）へ無停止切替する。
-  - 4 KiB サンプルのエントロピーが `H > 7.60 bpb`（`HxProbeResult::high_entropy`）のブロックで LZ マッチが成立しなかった場合は、不要な `RANS_ONLY` 試行を省略して即座に `HX_CODEC_RAW` へバイパスする（圧縮率損失ゼロ・GPU==CPU 完全一致維持）。
+  - 4 KiB サンプルのエントロピーが `H > 7.82 bpb`（`HxProbeResult::high_entropy`）のブロックで LZ マッチが成立しなかった場合は、不要な `RANS_ONLY` 試行を省略して即座に `HX_CODEC_RAW` へバイパスする（圧縮率損失ゼロ・GPU==CPU 完全一致維持）。
+  - rANS 12-bit 頻度正規化は四捨五入＋丸め逆方向優先調整＋比例残差配分により、CPU/GPU ビット完全一致を保ちつつ Shannon エントロピー超過を極小化する。
   - GPU エンコード／デコードとも、バッチごとの Metal コマンド投入を `@autoreleasepool` で囲み、GB 級ストリーミングでも Objective-C 一時オブジェクトが蓄積しない構造としている。
 - **ゼロコピー ARM64 NEON 並列デコード & 2 スロット非同期 GPU デコード (`DEC_SLOTS = 2`, `OUT_WR_SLOTS = 3`)**:
   - 単発 CLI 復号では、32 レーンを NEON レジスタ群 `uint32x4_t × 8` に常駐させたまま `vqtbl1q_u8` による全レーン並列リフィルを行うゼロコピー 32-way NEON 復号（`rans32_decode_tile_neon_bytes`）＋スレッドローカル 16 KB L1D 常駐 LUT 融合構築（NEON 4 要素並列 `rans32_read_freq_table_to_lut`）＋3 スロット非同期ファイル書出（`OUT_WR_SLOTS = 3`）により、Metal 起動遅延・L2 キャッシュスラッシング・中間コピーをゼロ化する。
@@ -277,7 +278,7 @@ Phase 3（`src/archive/`）は、一時 `.tar` ファイルを完全に廃止し
 | ファイル規模 | 格納方式 | パック上限 | 狙い |
 |---|---|---|---|
 | **小ファイル (`< 64 KiB`)** | **5 クラス型別 Solid Grouping** | `4 MiB` (`ASZ_SOLID_PACK_MAX`) | 類似コンテンツを連続結合してクロスファイル LZ 圧縮率を劇的に向上させつつ、部分展開時の復号上限を 4 MiB に抑える |
-| **大ファイル (`>= 64 KiB`)** | **並列正規化 FastCDC 重複排除 + 連続スパン直圧縮** | `128 MiB` (`ASZ_LARGE_PACK_MAX`) / `256 MiB` (`ASZ_STREAM_PACK_MAX`, `--no-dedup`) | 同一・類似チャンクを 1 回のみ格納。重複のない連続ユニークチャンク列はコピーせず `mmap` 領域から直接 `ASZ2` パックへストリーミング圧縮（`--no-dedup` 時は FastCDC を省略し 256 MiB 単位で直圧縮） |
+| **大ファイル (`>= 64 KiB`)** | **並列正規化 FastCDC 重複排除 + 連続スパン直圧縮** | 目標 `16 MiB` (`PACK_TARGET_MAX`, 形式上限 `128 MiB` `ASZ_LARGE_PACK_MAX`) / `256 MiB` (`ASZ_STREAM_PACK_MAX`, `--no-dedup`) | 同一・類似チャンクを 1 回のみ格納。重複のない連続ユニークチャンク列はコピーせず `mmap`/ダイレクトバッファから直接 `ASZ2` パックへストリーミング圧縮（`--no-dedup` 時は FastCDC を省略し 256 MiB 単位で直圧縮） |
 
 #### 5 クラス型分類（`asz_classify_file`）
 先頭マジックバイト → 拡張子 → 先頭 256 B の制御文字比率の順で高速分類する。
@@ -299,7 +300,7 @@ Phase 3（`src/archive/`）は、一時 `.tar` ファイルを完全に廃止し
   - **省 RSS 2 パス Phase B（`PACK_TARGET_MAX = 16 MiB`・`PackFlow = 80 MiB`）**:
     - Pass 0（`B1: 64 KiB .. 16 MiB`）: L2 キャッシュ融合 1 パス並列 `read() + FastCDC`（12w・32 MiB バッチ、最小 4 ファイル時は上限 48 MiB）＋ `B1DirectPool` ゼロコピー連続スパン直投入。完了直後に B1 プールを全解放して RSS を抑制する。
     - Pass 1（`B2: >= 16 MiB`）: `host_statistics64` で利用可能メモリを判定し、メモリ圧下の大規模アーカイブ（`>= 1.5 GiB` かつ `total_raw * 1.25 > avail_bytes`）では OS ページキャッシュ保護のため `F_NOCACHE` 8w 並列 `pread`（2 MiB ワークスティーリング）＋デカップリング 8 MiB スライス並列 FastCDC へ自動切替し、潤沢な RAM 環境では `mmap + F_RDADVISE` を選択する。`MEDIA`/`BINARY` はサイズ降順ソートで重複ファイル対を隣接化し、末尾を `MEDIA B2` で締めることで CPU 圧縮テールをゼロ化する。
-  - **NVMe 半二重調停 (`nvme_mtx`) + `AszAlignedWriter`**: Apple Silicon NVMe の同時 `F_NOCACHE` R/W 競合を半二重排他で回避しつつ、48 MiB × 3 スロット（16 KiB アライン・ゼロコピー `reserve_direct` / `commit_direct`・16 KiB アライン終端 `finalize`）で最大 3〜4+ GB/s のストリーミング書出を実現する。
+  - **NVMe 半二重調停 (`nvme_mtx`) + `AszAlignedWriter`**: Apple Silicon NVMe の同時 `F_NOCACHE` R/W 競合を半二重排他で回避しつつ、52 MiB × 3 スロット（`>= 512 MiB`、16 MiB パック×3 が直出力可能）/ 24 MiB × 3 スロット（`16..512 MiB`）の 16 KiB アライン・ゼロコピー `reserve_direct` / `commit_direct`・16 KiB アライン終端 `finalize` で最大 3〜4+ GB/s のストリーミング書出を実現する。
 - **160-bit 強コンテンツ指紋**: 1 パス 32 B ロードで `wyhash128`（`hash_lo`, `hash_hi`）と 3-way 並列 ARM64 ハードウェア `__crc32cd`（`crc32c`）を同時計算し、`(hash_lo, hash_hi, raw_size, crc32c)` で重複判定する。
 
 ### 4.2 `.aplz` v4 バイナリコンテナフォーマット
@@ -377,7 +378,7 @@ Phase 3（`src/archive/`）は、一時 `.tar` ファイルを完全に廃止し
 2. **256 KiB ブロック単位 O(1) 部分展開 (`aplz x archive.aplz -C out <path>`)**:
    - 指定ファイルが参照する Extent の `(pack_id, offset_in_pack, length)` のみを抽出し、`HeteroEngine::decompress_range` で該当 256 KiB ブロックだけを選択復号する（例: 128 MiB パック内の 128 KiB ファイルでも 1 ブロック = 256 KiB のみ復号、0.3 ms 未満）。
 3. **パック順序最適化・並列ファイル書出・ゼロバッファ直展開**:
-   - 全展開 (`extract`) および検証 (`verify`) では、対象ファイルを `(first_pack_id, offset_in_pack)` 順にソートし、6 スロット Pack LRU キャッシュ＋`F_RDADVISE` 先読みを併用する。同一 Pack 内の複数ファイル（Solid Pack 等）は APFS ディレクトリ vnode ロック競合を回避する 4 ワーカー並列ワークスティーリングで書出を行い、`umask` 事前キャッシュによる不要 `fchmod` 省略と同一パック内連続エクステントのゼロコピー `fwrite` 結合も実施する。
+   - 全展開 (`extract`) および検証 (`verify`) では、対象ファイルを `(first_pack_id, offset_in_pack)` 順にソートし、**バイト予算制 Pack LRU キャッシュ（`AszPackLruCache`: 最大 16 スロット / 160 MiB 上限）**＋`F_RDADVISE` 先読みを併用する。大型パック（`>= 64 MiB`、総展開サイズ `>= 128 MiB`）を含むアーカイブでは非同期 GPU デコード (`warmup_gpu_decode_async`) を先行起動する。同一 Pack 内の複数ファイル（Solid Pack 等）は APFS ディレクトリ vnode ロック競合を回避する 4 ワーカー並列ワークスティーリングで書出を行い、`umask` 事前キャッシュによる不要 `fchmod` 省略と同一パック内連続エクステントのゼロコピー `fwrite` 結合も実施する。
    - 非共有の連続大パックでは、`extract` / `extract_single_file` 双方で APFS `F_PREALLOCATE` + 3 スロット非同期ストリーミング直書出を行い、`verify` でも出力バッファ確保ゼロのストリーミング検証を実行する。
 4. **3 重破損検知 (`aplz t` / 展開時自動検証)**:
    - Layer 1: `AszFileHeader.header_crc32c` + `Central Directory` の `ASZ2` ブロック CRC32C
@@ -427,5 +428,5 @@ Phase 3（`src/archive/`）は、一時 `.tar` ファイルを完全に廃止し
 
 | ワークロード | 出力サイズ (圧縮率) | 重複排除削減 | 圧縮速度 (時間) | 整合性検査 (`t`) | ピーク RSS |
 |---|---:|---:|---:|---:|---:|
-| **3.61 GiB 実ディレクトリ**（19,375 ファイル / 2,633 ディレクトリ、高メモリ圧・巨大ファイルコールド SSD 読込） | **1.76 GiB (48.68%)** | 1.35 GiB (37.3%) | **1,838 MB/s (2.01 s)** | **8,918 MB/s (0.42 s)** | **716–802 MiB** |
+| **3.61 GiB 実ディレクトリ**（19,375 ファイル / 2,633 ディレクトリ、高メモリ圧・巨大ファイルコールド SSD 読込） | **1.76 GiB (48.67%)** | 1.35 GiB (37.3%) | **1,916 MB/s (1.93 s)** | **8,138 MB/s (0.45 s)** | **730–854 MiB** |
 | **959 MiB 混合ディレクトリ**（1,118 ファイル、RAM キャッシュ常駐） | **231.2 MiB (24.11%)** | 696.8 MiB (72.7%) | **6,739 MB/s (0.14 s)** | **8,303 MB/s (0.12 s)** | **451 MiB** |

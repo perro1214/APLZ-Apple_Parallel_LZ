@@ -297,13 +297,12 @@ kernel void hx_rans_batch_build(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (tid == 0u) {
-        uint n_nz = 0u, first_nz = 0u, best = 0u, best_cnt = 0u;
+        uint n_nz = 0u, first_nz = 0u;
         for (uint s = 0u; s < HX_N_SYMBOLS; ++s) {
             uint c = tg_cnt[s];
             if (c > 0u) {
                 if (n_nz == 0u) first_nz = s;
                 n_nz++;
-                if (c > best_cnt) { best_cnt = c; best = s; }
             }
         }
         job.n_nonzero = n_nz;
@@ -316,37 +315,102 @@ kernel void hx_rans_batch_build(
         } else {
             job.mode = HX_SUB_RANS;
             uint32_t assigned = 0u;
+            const uint64_t half_sz = uint64_t(raw_size) >> 1u;
             for (uint s = 0u; s < HX_N_SYMBOLS; ++s) {
                 uint c = tg_cnt[s];
                 if (c == 0u) {
                     tg_freq[s] = 0u;
                 } else {
-                    uint32_t f = uint32_t((uint64_t(c) * uint64_t(HX_PROB_SCALE)) / uint64_t(raw_size));
+                    uint32_t f = uint32_t((uint64_t(c) * uint64_t(HX_PROB_SCALE) + half_sz) / uint64_t(raw_size));
                     if (f == 0u) f = 1u;
                     if (f >= HX_PROB_SCALE) f = HX_PROB_SCALE - 1u;
                     tg_freq[s] = uint16_t(f);
                     assigned += f;
                 }
             }
-            int32_t diff = int32_t(HX_PROB_SCALE) - int32_t(assigned);
-            int32_t best_new = int32_t(tg_freq[best]) + diff;
-            if (best_new >= 1 && best_new <= int32_t(HX_PROB_SCALE - 1u)) {
-                tg_freq[best] = uint16_t(best_new);
-                assigned = HX_PROB_SCALE;
-            } else {
-                while (assigned < HX_PROB_SCALE) {
+            if (assigned < HX_PROB_SCALE) {
+                for (uint s = 0u; s < HX_N_SYMBOLS && assigned < HX_PROB_SCALE; ++s) {
+                    if (tg_freq[s] > 0u && tg_freq[s] < HX_PROB_SCALE - 1u &&
+                        uint64_t(tg_cnt[s]) * uint64_t(HX_PROB_SCALE) > uint64_t(tg_freq[s]) * uint64_t(raw_size)) {
+                        tg_freq[s]++;
+                        assigned++;
+                    }
+                }
+            } else if (assigned > HX_PROB_SCALE) {
+                for (uint s = 0u; s < HX_N_SYMBOLS && assigned > HX_PROB_SCALE; ++s) {
+                    if (tg_freq[s] > 1u &&
+                        uint64_t(tg_cnt[s]) * uint64_t(HX_PROB_SCALE) < uint64_t(tg_freq[s]) * uint64_t(raw_size)) {
+                        tg_freq[s]--;
+                        assigned--;
+                    }
+                }
+            }
+            if (assigned < HX_PROB_SCALE) {
+                uint32_t ex = HX_PROB_SCALE - assigned;
+                uint32_t elig = 0u;
+                for (uint s = 0u; s < HX_N_SYMBOLS; ++s) {
+                    if (tg_freq[s] > 0u && tg_freq[s] < HX_PROB_SCALE - 1u) elig += tg_freq[s];
+                }
+                if (elig > 0u) {
                     for (uint s = 0u; s < HX_N_SYMBOLS && assigned < HX_PROB_SCALE; ++s) {
-                        if (tg_freq[s] > 0u && tg_freq[s] < HX_PROB_SCALE - 1u) { tg_freq[s]++; assigned++; }
+                        if (tg_freq[s] > 0u && tg_freq[s] < HX_PROB_SCALE - 1u) {
+                            uint32_t add = uint32_t((uint64_t(tg_freq[s]) * uint64_t(ex)) / uint64_t(elig));
+                            uint32_t room = (HX_PROB_SCALE - 1u) - tg_freq[s];
+                            if (add > room) add = room;
+                            if (add > HX_PROB_SCALE - assigned) add = HX_PROB_SCALE - assigned;
+                            tg_freq[s] = uint16_t(tg_freq[s] + add);
+                            assigned += add;
+                        }
+                    }
+                }
+                while (assigned < HX_PROB_SCALE) {
+                    uint32_t max_f = 0u, max_s = 0u;
+                    for (uint s = 0u; s < HX_N_SYMBOLS; ++s) {
+                        if (tg_freq[s] < HX_PROB_SCALE - 1u && tg_freq[s] > max_f) { max_f = tg_freq[s]; max_s = s; }
+                    }
+                    uint32_t thr = (max_f >> 1u) > 1u ? (max_f >> 1u) : 1u;
+                    bool prog = false;
+                    for (uint s = 0u; s < HX_N_SYMBOLS && assigned < HX_PROB_SCALE; ++s) {
+                        if (tg_freq[s] >= thr && tg_freq[s] < HX_PROB_SCALE - 1u) {
+                            tg_freq[s]++;
+                            assigned++;
+                            prog = true;
+                        }
+                    }
+                    if (!prog) { tg_freq[max_s]++; assigned++; }
+                }
+            } else if (assigned > HX_PROB_SCALE) {
+                uint32_t ex = assigned - HX_PROB_SCALE;
+                uint32_t slack = 0u;
+                for (uint s = 0u; s < HX_N_SYMBOLS; ++s) {
+                    if (tg_freq[s] > 1u) slack += (tg_freq[s] - 1u);
+                }
+                if (slack > 0u) {
+                    for (uint s = 0u; s < HX_N_SYMBOLS && assigned > HX_PROB_SCALE; ++s) {
+                        if (tg_freq[s] > 1u) {
+                            uint32_t dec = uint32_t((uint64_t(tg_freq[s] - 1u) * uint64_t(ex)) / uint64_t(slack));
+                            if (dec > tg_freq[s] - 1u) dec = tg_freq[s] - 1u;
+                            if (dec > assigned - HX_PROB_SCALE) dec = assigned - HX_PROB_SCALE;
+                            tg_freq[s] = uint16_t(tg_freq[s] - dec);
+                            assigned -= dec;
+                        }
                     }
                 }
                 while (assigned > HX_PROB_SCALE) {
-                    uint max_s = 0u, max_f = 0u;
-                    for (uint s = 0u; s < HX_N_SYMBOLS; ++s)
+                    uint32_t max_f = 0u, max_s = 0u;
+                    for (uint s = 0u; s < HX_N_SYMBOLS; ++s) {
                         if (tg_freq[s] > max_f) { max_f = tg_freq[s]; max_s = s; }
-                    if (max_f <= 1u) break;
-                    uint32_t dec = min(assigned - HX_PROB_SCALE, max_f - 1u);
-                    tg_freq[max_s] -= uint16_t(dec);
-                    assigned -= dec;
+                    }
+                    uint32_t thr = (max_f >> 1u) > 2u ? (max_f >> 1u) : 2u;
+                    bool prog = false;
+                    for (uint s = 0u; s < HX_N_SYMBOLS && assigned > HX_PROB_SCALE; ++s) {
+                        if (tg_freq[s] >= thr && tg_freq[s] > 1u) {
+                            tg_freq[s]--;
+                            assigned--;
+                            prog = true;
+                        }
+                    }
+                    if (!prog) { tg_freq[max_s]--; assigned--; }
                 }
             }
             uint16_t cum = 0u;

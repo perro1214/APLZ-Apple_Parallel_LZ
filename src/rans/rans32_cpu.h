@@ -13,6 +13,117 @@
 #include <arm_neon.h>
 #endif
 
+// ─── 0. 12-bit 頻度正規化 (四捨五入 + 比例残差配分 — CPU/GPU ビット完全一致) ─────
+static inline void rans32_normalize_freqs(
+    const uint32_t* cnt,
+    uint32_t        raw_size,
+    uint16_t*       freq
+) {
+    uint32_t assigned = 0u;
+    const uint64_t half = (uint64_t)raw_size >> 1u;
+    for (uint32_t s = 0u; s < RANS32_N_SYMBOLS; ++s) {
+        uint32_t c = cnt[s];
+        if (c == 0u) {
+            freq[s] = 0u;
+        } else {
+            uint32_t f = (uint32_t)(((uint64_t)c * RANS32_PROB_SCALE + half) / raw_size);
+            if (f == 0u) f = 1u;
+            if (f >= RANS32_PROB_SCALE) f = RANS32_PROB_SCALE - 1u;
+            freq[s] = (uint16_t)f;
+            assigned += f;
+        }
+    }
+
+    // Pass 1: 丸め方向と逆側のシンボルを優先調整 (歪み最小)
+    if (assigned < RANS32_PROB_SCALE) {
+        for (uint32_t s = 0u; s < RANS32_N_SYMBOLS && assigned < RANS32_PROB_SCALE; ++s) {
+            if (freq[s] > 0u && freq[s] < RANS32_PROB_SCALE - 1u &&
+                (uint64_t)cnt[s] * RANS32_PROB_SCALE > (uint64_t)freq[s] * raw_size) {
+                freq[s]++;
+                assigned++;
+            }
+        }
+    } else if (assigned > RANS32_PROB_SCALE) {
+        for (uint32_t s = 0u; s < RANS32_N_SYMBOLS && assigned > RANS32_PROB_SCALE; ++s) {
+            if (freq[s] > 1u &&
+                (uint64_t)cnt[s] * RANS32_PROB_SCALE < (uint64_t)freq[s] * raw_size) {
+                freq[s]--;
+                assigned--;
+            }
+        }
+    }
+
+    // Pass 2: 残差がある場合は頻度に比例配分して相対確率を維持
+    if (assigned < RANS32_PROB_SCALE) {
+        uint32_t ex = RANS32_PROB_SCALE - assigned;
+        uint32_t elig = 0u;
+        for (uint32_t s = 0u; s < RANS32_N_SYMBOLS; ++s) {
+            if (freq[s] > 0u && freq[s] < RANS32_PROB_SCALE - 1u) elig += freq[s];
+        }
+        if (elig > 0u) {
+            for (uint32_t s = 0u; s < RANS32_N_SYMBOLS && assigned < RANS32_PROB_SCALE; ++s) {
+                if (freq[s] > 0u && freq[s] < RANS32_PROB_SCALE - 1u) {
+                    uint32_t add = (uint32_t)(((uint64_t)freq[s] * ex) / elig);
+                    uint32_t room = (RANS32_PROB_SCALE - 1u) - freq[s];
+                    if (add > room) add = room;
+                    if (add > RANS32_PROB_SCALE - assigned) add = RANS32_PROB_SCALE - assigned;
+                    freq[s] = (uint16_t)(freq[s] + add);
+                    assigned += add;
+                }
+            }
+        }
+        while (assigned < RANS32_PROB_SCALE) {
+            uint32_t max_f = 0u, max_s = 0u;
+            for (uint32_t s = 0u; s < RANS32_N_SYMBOLS; ++s) {
+                if (freq[s] < RANS32_PROB_SCALE - 1u && freq[s] > max_f) { max_f = freq[s]; max_s = s; }
+            }
+            uint32_t thr = (max_f >> 1u) > 1u ? (max_f >> 1u) : 1u;
+            bool prog = false;
+            for (uint32_t s = 0u; s < RANS32_N_SYMBOLS && assigned < RANS32_PROB_SCALE; ++s) {
+                if (freq[s] >= thr && freq[s] < RANS32_PROB_SCALE - 1u) {
+                    freq[s]++;
+                    assigned++;
+                    prog = true;
+                }
+            }
+            if (!prog) { freq[max_s]++; assigned++; }
+        }
+    } else if (assigned > RANS32_PROB_SCALE) {
+        uint32_t ex = assigned - RANS32_PROB_SCALE;
+        uint32_t slack = 0u;
+        for (uint32_t s = 0u; s < RANS32_N_SYMBOLS; ++s) {
+            if (freq[s] > 1u) slack += (freq[s] - 1u);
+        }
+        if (slack > 0u) {
+            for (uint32_t s = 0u; s < RANS32_N_SYMBOLS && assigned > RANS32_PROB_SCALE; ++s) {
+                if (freq[s] > 1u) {
+                    uint32_t dec = (uint32_t)(((uint64_t)(freq[s] - 1u) * ex) / slack);
+                    if (dec > freq[s] - 1u) dec = freq[s] - 1u;
+                    if (dec > assigned - RANS32_PROB_SCALE) dec = assigned - RANS32_PROB_SCALE;
+                    freq[s] = (uint16_t)(freq[s] - dec);
+                    assigned -= dec;
+                }
+            }
+        }
+        while (assigned > RANS32_PROB_SCALE) {
+            uint32_t max_f = 0u, max_s = 0u;
+            for (uint32_t s = 0u; s < RANS32_N_SYMBOLS; ++s) {
+                if (freq[s] > max_f) { max_f = freq[s]; max_s = s; }
+            }
+            uint32_t thr = (max_f >> 1u) > 2u ? (max_f >> 1u) : 2u;
+            bool prog = false;
+            for (uint32_t s = 0u; s < RANS32_N_SYMBOLS && assigned > RANS32_PROB_SCALE; ++s) {
+                if (freq[s] >= thr && freq[s] > 1u) {
+                    freq[s]--;
+                    assigned--;
+                    prog = true;
+                }
+            }
+            if (!prog) { freq[max_s]--; assigned--; }
+        }
+    }
+}
+
 // ─── 1. CPU 側テーブル構築 (Metal rans32_build_tables とビット完全一致) ─────────
 static inline void rans32_cpu_build_tables(
     const uint8_t*   blk,
@@ -26,12 +137,11 @@ static inline void rans32_cpu_build_tables(
         cnt[blk[i]]++;
     }
 
-    uint32_t n_nz = 0, first_nz = 0, best = 0, best_cnt = 0;
+    uint32_t n_nz = 0, first_nz = 0;
     for (uint32_t s = 0; s < RANS32_N_SYMBOLS; ++s) {
         if (cnt[s] > 0) {
             if (n_nz == 0) first_nz = s;
             n_nz++;
-            if (cnt[s] > best_cnt) { best_cnt = cnt[s]; best = s; }
         }
     }
 
@@ -55,44 +165,7 @@ static inline void rans32_cpu_build_tables(
     out_meta->mode = RANS32_MODE_RANS;
 
     uint16_t freq[RANS32_N_SYMBOLS] = {};
-    uint32_t assigned = 0;
-    for (uint32_t s = 0; s < RANS32_N_SYMBOLS; ++s) {
-        if (cnt[s] == 0) {
-            freq[s] = 0;
-        } else {
-            uint32_t f = (uint32_t)(((uint64_t)cnt[s] * RANS32_PROB_SCALE) / raw_size);
-            if (f == 0u) f = 1u;
-            if (f >= RANS32_PROB_SCALE) f = RANS32_PROB_SCALE - 1u;
-            freq[s] = (uint16_t)f;
-            assigned += f;
-        }
-    }
-
-    int32_t diff = (int32_t)RANS32_PROB_SCALE - (int32_t)assigned;
-    int32_t best_new = (int32_t)freq[best] + diff;
-    if (best_new >= 1 && best_new <= (int32_t)(RANS32_PROB_SCALE - 1u)) {
-        freq[best] = (uint16_t)best_new;
-        assigned = RANS32_PROB_SCALE;
-    } else {
-        while (assigned < RANS32_PROB_SCALE) {
-            for (uint32_t s = 0; s < RANS32_N_SYMBOLS && assigned < RANS32_PROB_SCALE; ++s) {
-                if (freq[s] > 0 && freq[s] < RANS32_PROB_SCALE - 1u) {
-                    freq[s]++;
-                    assigned++;
-                }
-            }
-        }
-        while (assigned > RANS32_PROB_SCALE) {
-            uint32_t max_s = 0, max_f = 0;
-            for (uint32_t s = 0; s < RANS32_N_SYMBOLS; ++s) {
-                if (freq[s] > max_f) { max_f = freq[s]; max_s = s; }
-            }
-            if (max_f <= 1u) break;
-            uint32_t dec = std::min(assigned - RANS32_PROB_SCALE, max_f - 1u);
-            freq[max_s] -= (uint16_t)dec;
-            assigned -= dec;
-        }
-    }
+    rans32_normalize_freqs(cnt, raw_size, freq);
 
     uint16_t cum = 0;
     for (uint32_t s = 0; s < RANS32_N_SYMBOLS; ++s) {
@@ -311,14 +384,13 @@ static inline void rans32_cpu_build_tables_fast(
     for (; i < raw_size; ++i) c0[blk[i]]++;
 
     uint32_t cnt[RANS32_N_SYMBOLS];
-    uint32_t n_nz = 0u, first_nz = 0u, best = 0u, best_cnt = 0u;
+    uint32_t n_nz = 0u, first_nz = 0u;
     for (uint32_t s = 0u; s < RANS32_N_SYMBOLS; ++s) {
         uint32_t c = c0[s] + c1[s] + c2[s] + c3[s];
         cnt[s] = c;
         if (c > 0u) {
             if (n_nz == 0u) first_nz = s;
             n_nz++;
-            if (c > best_cnt) { best_cnt = c; best = s; }
         }
     }
 
@@ -338,40 +410,7 @@ static inline void rans32_cpu_build_tables_fast(
     out_meta->mode = RANS32_MODE_RANS;
 
     uint16_t freq[RANS32_N_SYMBOLS] = {};
-    uint32_t assigned = 0u;
-    for (uint32_t s = 0u; s < RANS32_N_SYMBOLS; ++s) {
-        uint32_t c = cnt[s];
-        if (c > 0u) {
-            uint32_t f = (uint32_t)(((uint64_t)c * RANS32_PROB_SCALE) / raw_size);
-            if (f == 0u) f = 1u;
-            if (f >= RANS32_PROB_SCALE) f = RANS32_PROB_SCALE - 1u;
-            freq[s] = (uint16_t)f;
-            assigned += f;
-        }
-    }
-
-    int32_t diff = (int32_t)RANS32_PROB_SCALE - (int32_t)assigned;
-    int32_t best_new = (int32_t)freq[best] + diff;
-    if (best_new >= 1 && best_new <= (int32_t)(RANS32_PROB_SCALE - 1u)) {
-        freq[best] = (uint16_t)best_new;
-        assigned = RANS32_PROB_SCALE;
-    } else {
-        while (assigned < RANS32_PROB_SCALE) {
-            for (uint32_t s = 0u; s < RANS32_N_SYMBOLS && assigned < RANS32_PROB_SCALE; ++s) {
-                if (freq[s] > 0u && freq[s] < RANS32_PROB_SCALE - 1u) { freq[s]++; assigned++; }
-            }
-        }
-        while (assigned > RANS32_PROB_SCALE) {
-            uint32_t max_s = 0u, max_f = 0u;
-            for (uint32_t s = 0u; s < RANS32_N_SYMBOLS; ++s) {
-                if (freq[s] > max_f) { max_f = freq[s]; max_s = s; }
-            }
-            if (max_f <= 1u) break;
-            uint32_t dec = std::min(assigned - RANS32_PROB_SCALE, max_f - 1u);
-            freq[max_s] -= (uint16_t)dec;
-            assigned -= dec;
-        }
-    }
+    rans32_normalize_freqs(cnt, raw_size, freq);
 
     uint16_t cum = 0u;
     for (uint32_t s = 0u; s < RANS32_N_SYMBOLS; ++s) {

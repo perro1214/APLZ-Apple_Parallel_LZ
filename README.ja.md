@@ -14,11 +14,11 @@ CPU の P-core・E-core と Apple GPU を 3 スロット完全非同期パイプ
 
 - **Apple Silicon「32-way 対称性」**: Apple GPU の SIMD-group 幅（32）と ARM64 NEON の 128-bit レジスタ群（32 本、`uint32x4_t × 8`）に 1:1 対応する **32-way Coalesced rANS** を採用。GPU と CPU で **1 ビット残らず完全一致** する出力を生成します。
 - **Zero-Cold-Start Hybrid CPU/GPU 制御**:
-  - 小〜中ファイル（`< 384 MiB`）: Metal 起動コストを避け、ARM64 NEON（`vqtbl1q_u8` 32-way rANS 復号・L1D 融合 1 パス 64-bit 1 乗算 4-way ILP 符号化）で起動遅延 0 ms のまま完走。出力バッファへのゼロコピー直書出および高エントロピー（`H > 7.60`）LZ 失敗ブロックの即 `RAW` バイパスを実装。
+  - 小〜中ファイル（`< 384 MiB`）: Metal 起動コストを避け、ARM64 NEON（`vqtbl1q_u8` 32-way rANS 復号・L1D 融合 1 パス 64-bit 1 乗算 4-way ILP 符号化）で起動遅延 0 ms のまま完走。出力バッファへのゼロコピー直書出および高エントロピー（`H > 7.82`）LZ 失敗ブロックの即 `RAW` バイパスを実装。
   - 大ファイル（`>= 384 MiB`）: 先頭バッチを CPU で即時処理しつつ裏側で Metal を非同期初期化し、完了次第 **3 スロット並列パイプライン（CPU LZ+前処理 || Apple GPU rANS || ゼロコピー直出力＋非同期書出）** へ自動移行。
 - **OpenZL 型ブロック別可逆前処理**: 256 KiB ブロックごとに高速プローブを行い、`SHUFFLE2`（FP16/BF16 AI 重み・プレーン別 rANS＋高エントロピー仮数部 RAW バイパス）、`SHUFFLE4`（FP32/Int32 数値・科学技術データ）、`ARM64_BCJ`（Apple Silicon Mach-O 実行バイナリ）、`RAW`/`RLE` を自動選択。
 - **一時 `.tar` 廃止の `.aplz` v4 ネイティブコンテナ**:
-  - **正規化 FastCDC**（8 バイト並列加算木 Gear Hash, 16〜256 KiB, 160-bit 強指紋）と **APFS/NVMe 最適化非同期 I/O パイプライン**: 24 ワーカー `getattrlistbulk(2)` ディレクトリ走査、ワーカー別セマフォ起床の永続ネイティブ I/O スレッドプール（`AszIoPool`、小ファイル `openat` 最大 48 スレッド）、L2 融合 1 パス中ファイル並列処理、`host_statistics64` による RAM 連動の `F_NOCACHE` 並列 `pread`＋デカップリング FastCDC / `mmap + F_RDADVISE` 自動切替、NVMe 半二重 R/W 調停、および 48 MiB × 3 スロットのゼロコピー `F_ALLOCATEALL`＋`F_NOCACHE` ストリーミング書出を搭載。
+  - **正規化 FastCDC**（8 バイト並列加算木 Gear Hash, 16〜256 KiB, 160-bit 強指紋）と **APFS/NVMe 最適化非同期 I/O パイプライン**: 24 ワーカー `getattrlistbulk(2)` ディレクトリ走査、ワーカー別セマフォ起床の永続ネイティブ I/O スレッドプール（`AszIoPool`、小ファイル `openat` 最大 48 スレッド）、L2 融合 1 パス中ファイル並列処理、`host_statistics64` による RAM 連動の `F_NOCACHE` 並列 `pread`＋デカップリング FastCDC / `mmap + F_RDADVISE` 自動切替、NVMe 半二重 R/W 調停、52 MiB (`>= 512 MiB`) / 24 MiB (`16–512 MiB`) × 3 スロットのゼロコピー `F_ALLOCATEALL`＋`F_NOCACHE` ストリーミング書出、およびバイト予算制 Pack LRU キャッシュ（最大 16 スロット / 160 MiB）を搭載。
   - **型別 Solid Grouping** により、64 KiB 未満の小ファイルをデータ種別（`TEXT`/`CODE`/`NUM`/`MEDIA`/`BIN`）かつ拡張子順で 4 MiB 上限の Solid Pack へ集約。
   - **O(1) 一覧表示＆部分展開**: 末尾の圧縮セントラルディレクトリを読むだけで数 ms で一覧表示し、巨大アーカイブから 1 ファイルだけ取り出す場合も該当する 256 KiB ブロックのみを選択復号します。
 - **3 重整合性検証と安全性**: 3-way 並列 ARM64 ハードウェア CRC32C と $\text{GF}(2)$ 結合により Header・Pack・256 KiB Block・Chunk・File を全層検証。Zip-Slip およびシンボリックリンク経由のディレクトリ逸脱を厳格に拒否します。
@@ -93,7 +93,7 @@ aplz d archive.aplz restored.bin
 
 | ワークロード | 入力 → 出力 (圧縮率) | 重複排除削減 | 圧縮速度 (時間) | 検証 (`t`) | ピーク RSS |
 | :--- | :--- | ---: | ---: | ---: | ---: |
-| **3.61 GiB 実ディレクトリ**（19,375 ファイル / 2,633 ディレクトリ、高メモリ圧・巨大ファイルコールド SSD 読込） | 3.61 GiB → **1.76 GiB (48.68%)** | 1.35 GiB (37.3%) | **1,838 MB/s (2.01 秒)** | **8,918 MB/s (0.42 秒)** | **716–802 MiB** |
+| **3.61 GiB 実ディレクトリ**（19,375 ファイル / 2,633 ディレクトリ、高メモリ圧・巨大ファイルコールド SSD 読込） | 3.61 GiB → **1.76 GiB (48.67%)** | 1.35 GiB (37.3%) | **1,916 MB/s (1.93 秒)** | **8,138 MB/s (0.45 秒)** | **730–854 MiB** |
 | **959 MiB 混合ディレクトリ**（1,118 ファイル：小・中・大ファイル混在、RAM キャッシュ常駐） | 959.1 MiB → **231.2 MiB (24.11%)** | 696.8 MiB (72.7%) | **6,739 MB/s (0.14 秒)** | **8,303 MB/s (0.12 秒)** | **451 MiB** |
 
 ### 3. 大容量単一ファイル — 1.00 GiB 混在データ（`FP32 + FP16 + Mach-O + Mixed`）
