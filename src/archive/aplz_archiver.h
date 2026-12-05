@@ -734,24 +734,27 @@ public:
     }
 };
 
-// ─── バイト予算制 Pack LRU キャッシュ (最大 16 スロット / 160 MiB 上限でクロス・パック再復号を防止) ─
+// ─── バイト予算制 Pack LRU キャッシュ (最大 16 スロット / 160 MiB 上限・未初期化 HxRawBuf でゼロ初期化排除) ─
 struct AszPackLruCache {
     static const int    MAX_SLOTS    = 16;
     static const size_t BUDGET_BYTES = 160ull * 1024ull * 1024ull;
     struct Slot {
-        uint32_t             pack_id = UINT32_MAX;
-        uint64_t             lru_ts  = 0u;
-        std::vector<uint8_t> data;
+        uint32_t pack_id = UINT32_MAX;
+        uint64_t lru_ts  = 0u;
+        HxRawBuf buf;
+        size_t   len     = 0u;
+        const uint8_t* data() const noexcept { return buf.data(); }
+        size_t         size() const noexcept { return len; }
     };
     Slot     slots[MAX_SLOTS];
     uint64_t clock      = 0u;
     size_t   used_bytes = 0u;
 
-    const std::vector<uint8_t>* find(uint32_t pid) noexcept {
+    const Slot* find(uint32_t pid) noexcept {
         for (int k = 0; k < MAX_SLOTS; ++k) {
             if (slots[k].pack_id == pid) {
                 slots[k].lru_ts = ++clock;
-                return &slots[k].data;
+                return &slots[k];
             }
         }
         return nullptr;
@@ -764,6 +767,14 @@ struct AszPackLruCache {
         return false;
     }
 
+    bool needs_eviction(size_t incoming_bytes) const noexcept {
+        if (used_bytes + incoming_bytes > BUDGET_BYTES) return true;
+        for (int k = 0; k < MAX_SLOTS; ++k) {
+            if (slots[k].pack_id == UINT32_MAX) return false;
+        }
+        return true;
+    }
+
     int prepare_slot(size_t incoming_bytes) {
         while (used_bytes + incoming_bytes > BUDGET_BYTES) {
             int lru = -1;
@@ -774,26 +785,29 @@ struct AszPackLruCache {
                 }
             }
             if (lru < 0) break;
-            used_bytes -= slots[lru].data.size();
+            used_bytes -= slots[lru].len;
             slots[lru].pack_id = UINT32_MAX;
             slots[lru].lru_ts  = 0u;
-            std::vector<uint8_t>().swap(slots[lru].data);
+            slots[lru].len     = 0u;
+            slots[lru].buf     = HxRawBuf(); // OS へ実メモリ返却
         }
         int victim = 0;
         for (int k = 0; k < MAX_SLOTS; ++k) {
             if (slots[k].pack_id == UINT32_MAX) return k;
             if (slots[k].lru_ts < slots[victim].lru_ts) victim = k;
         }
-        used_bytes -= slots[victim].data.size();
+        used_bytes -= slots[victim].len;
         slots[victim].pack_id = UINT32_MAX;
         slots[victim].lru_ts  = 0u;
+        slots[victim].len     = 0u;
         return victim;
     }
 
-    void commit_slot(int idx, uint32_t pid) noexcept {
+    void commit_slot(int idx, uint32_t pid, size_t actual_len) noexcept {
         slots[idx].pack_id = pid;
         slots[idx].lru_ts  = ++clock;
-        used_bytes += slots[idx].data.size();
+        slots[idx].len     = actual_len;
+        used_bytes += actual_len;
     }
 };
 
@@ -1737,6 +1751,8 @@ public:
                                                     : (16ull * 1024ull * 1024ull);
         static const size_t   MED_BATCH_FILES = 384u;
         static const uint32_t PACK_TARGET_MAX = 16u * 1024u * 1024u;
+        static_assert(PACK_TARGET_MAX == ASZ_LARGE_PACK_MAX,
+                      "PACK_TARGET_MAX must match ASZ_LARGE_PACK_MAX");
         static const uint32_t MED_PACK_FLUSH  = PACK_TARGET_MAX;
 
         static const size_t B1_RING = 4u;
@@ -2211,12 +2227,7 @@ public:
                         size_t foff = 0u;
                         while (foff < fsize) {
                             uint32_t slen = (uint32_t)std::min((size_t)PACK_TARGET_MAX, fsize - foff);
-                            const size_t n_adv = (slen + 16u * 1024u * 1024u - 1u) / (16u * 1024u * 1024u);
-                            dispatch_apply(n_adv, par_q, ^(size_t ai) {
-                                uint64_t aoff = (uint64_t)foff + (uint64_t)ai * 16ull * 1024ull * 1024ull;
-                                uint64_t alen = std::min(16ull * 1024ull * 1024ull, (uint64_t)(foff + slen) - aoff);
-                                hx_advise_read_fd(fd, aoff, alen);
-                            });
+                            if (slen >= 1024u * 1024u) hx_advise_read_fd(fd, (uint64_t)foff, (uint64_t)slen);
                             uint32_t pid = next_pack_id;
                             uint32_t cid = (uint32_t)chunks.size();
                             chunks.push_back({ pid, 0u, slen, 0u, 0ULL, 0ULL });
@@ -2382,6 +2393,10 @@ public:
                                     if (sp.is_last_win) carry_p->reset();
                                 }
                                 sl.mgs[k] = mg;
+                                // mmap パスでは 8 MiB スライス毎の重複発行を避け、ウィンドウ/スパン単位 (最大 64 MiB) で 1 回だけ先行 F_RDADVISE!
+                                if (!use_direct_huge && sp.win_len >= 1024u * 1024u) {
+                                    hx_advise_read_fd(mg->fd, (uint64_t)sp.win_off, (uint64_t)sp.win_len);
+                                }
                                 uint8_t* direct_span_base = use_direct_huge ? (sl.win_buf->data() + sl.span_buf_offs[k]) : nullptr;
                                 sl.span_bases[k] = use_direct_huge ? (const uint8_t*)direct_span_base
                                                                    : ((const uint8_t*)mg->ptr + sp.win_off);
@@ -2499,7 +2514,6 @@ public:
                                             uint32_t sj_i = ord_p[wi];
                                             const HugeSliceJob& sj = sj_p[sj_i];
                                             const size_t slen = sj.end - sj.base;
-                                            hx_advise_read_fd(sj.fd, (uint64_t)sj.base, (uint64_t)slen);
                                             const uint8_t* slice_ptr = sj.fdata + sj.base;
                                             auto& local = so_p[sj_i];
                                             local.reserve(slen / 48000u + 4u);
@@ -2983,10 +2997,10 @@ public:
         dispatch_queue_t par_q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
         if (!use_partial) maybe_warmup_gpu_decode(eng, dir);
 
-        // フル展開用バイト予算制 Pack LRU キャッシュ (最大 16 スロット / 160 MiB 上限でクロス・パック再復号を激減!)
+        // フル展開用バイト予算制 Pack LRU キャッシュ (最大 16 スロット / 160 MiB 上限・未初期化 HxRawBuf)
         AszPackLruCache cache;
 
-        auto get_decoded_pack = [&](uint32_t pid) -> const std::vector<uint8_t>* {
+        auto get_decoded_pack = [&](uint32_t pid) -> const AszPackLruCache::Slot* {
             if (const auto* hit = cache.find(pid)) return hit;
             const AszPackDesc& pk = dir.packs[pid];
             int victim = cache.prepare_slot(pk.raw_size);
@@ -2996,15 +3010,19 @@ public:
                 last_error = "Pack CRC32C mismatch (corrupted archive)";
                 return nullptr;
             }
-            if (!eng.decompress(pbytes, (size_t)pk.comp_size, cache.slots[victim].data) ||
-                cache.slots[victim].data.size() != pk.raw_size) {
+            cache.slots[victim].buf.ensure(pk.raw_size);
+            size_t dec_sz = 0u;
+            if (!cache.slots[victim].buf.data() ||
+                !eng.decompress_into(pbytes, (size_t)pk.comp_size,
+                                     cache.slots[victim].buf.data(), pk.raw_size, &dec_sz) ||
+                dec_sz != pk.raw_size) {
                 last_error = "Pack decompression failed";
                 return nullptr;
             }
-            cache.commit_slot(victim, pid);
+            cache.commit_slot(victim, pid, dec_sz);
             stats.packs_decoded++;
             stats.blocks_decoded += (pk.raw_size + HX_BLOCK_SIZE - 1u) / HX_BLOCK_SIZE;
-            return &cache.slots[victim].data;
+            return &cache.slots[victim];
         };
 
         // 各 Pack への選択済み Extent 参照数を集計 (非共有大パックのゼロバッファ直展開判定に使用)
@@ -3073,9 +3091,9 @@ public:
         }
 
         // Phase 2: 通常ファイル展開
-        std::vector<uint8_t> range_tmp;
+        HxRawBuf range_tmp;
         if (ok && use_partial) {
-            // O(1) ブロック単位ランダムアクセス部分展開パス
+            // O(1) ブロック単位ランダムアクセス部分展開パス (同一 Pack 連続 Extent をラン結合し重複ブロック復号を根絶!)
             for (uint32_t idx : file_entries) {
                 const AszEntryDesc& en = dir.entries[idx];
                 std::string rel  = dir.entry_path(en);
@@ -3087,29 +3105,56 @@ public:
 
                 uint32_t crc_st = asz_crc32c_init();
                 uint64_t written = 0u;
-                for (uint32_t ei = 0u; ei < en.num_extents; ++ei) {
-                    const AszExtentDesc& ex = dir.extents[en.first_extent + ei];
-                    const AszChunkDesc&  ch = dir.chunks[ex.chunk_id];
-                    const AszPackDesc&   pk = dir.packs[ch.pack_id];
-                    range_tmp.resize(ex.length);
-                    uint32_t bdec = 0u;
-                    if (!eng.decompress_range(mapped + pk.file_offset, (size_t)pk.comp_size,
-                                              (uint64_t)ch.offset_in_pack + ex.offset_in_chunk,
-                                              ex.length, range_tmp.data(), &bdec)) {
-                        last_error = "Partial range decompression failed";
-                        ok = false; break;
+                uint32_t ei = 0u;
+                while (ei < en.num_extents && ok) {
+                    const AszExtentDesc& ex0 = dir.extents[en.first_extent + ei];
+                    const AszChunkDesc&  ch0 = dir.chunks[ex0.chunk_id];
+                    const uint32_t       pid = ch0.pack_id;
+                    const AszPackDesc&   pk  = dir.packs[pid];
+                    const uint64_t run_start = (uint64_t)ch0.offset_in_pack + ex0.offset_in_chunk;
+                    uint64_t       run_len   = 0u;
+                    uint32_t       ej        = ei;
+                    while (ej < en.num_extents) {
+                        const AszExtentDesc& ex = dir.extents[en.first_extent + ej];
+                        const AszChunkDesc&  ch = dir.chunks[ex.chunk_id];
+                        if (ch.pack_id != pid ||
+                            (uint64_t)ch.offset_in_pack + ex.offset_in_chunk != run_start + run_len) {
+                            break;
+                        }
+                        if (run_len > 0u && run_len + ex.length > ASZ_LARGE_PACK_MAX) break;
+                        run_len += ex.length;
+                        ej++;
                     }
-                    stats.blocks_decoded += bdec;
-                    if (ex.offset_in_chunk == 0u && ex.length == ch.raw_size &&
-                        hx_crc32c(range_tmp.data(), ex.length) != ch.crc32c) {
-                        last_error = "Chunk CRC32C mismatch";
-                        ok = false; break;
+                    if (run_len > 0u) {
+                        range_tmp.ensure((size_t)run_len);
+                        if (!range_tmp.data()) { last_error = "Out of memory in partial extract"; ok = false; break; }
+                        uint32_t bdec = 0u;
+                        if (!eng.decompress_range(mapped + pk.file_offset, (size_t)pk.comp_size,
+                                                  run_start, run_len, range_tmp.data(), &bdec)) {
+                            last_error = "Partial range decompression failed";
+                            ok = false; break;
+                        }
+                        stats.blocks_decoded += bdec;
+                        uint64_t off_in_run = 0u;
+                        for (uint32_t ek = ei; ek < ej; ++ek) {
+                            const AszExtentDesc& ex = dir.extents[en.first_extent + ek];
+                            const AszChunkDesc&  ch = dir.chunks[ex.chunk_id];
+                            const uint8_t* ptr = range_tmp.data() + off_in_run;
+                            if (ex.offset_in_chunk == 0u && ex.length == ch.raw_size &&
+                                hx_crc32c(ptr, ex.length) != ch.crc32c) {
+                                last_error = "Chunk CRC32C mismatch";
+                                ok = false; break;
+                            }
+                            off_in_run += ex.length;
+                        }
+                        if (!ok) break;
+                        crc_st = asz_crc32c_update(crc_st, range_tmp.data(), (size_t)run_len);
+                        if (!hx_write_all_fd(ofd, range_tmp.data(), (size_t)run_len)) {
+                            last_error = "File write failed: " + full; ok = false; break;
+                        }
+                        written += run_len;
                     }
-                    crc_st = asz_crc32c_update(crc_st, range_tmp.data(), ex.length);
-                    if (ex.length > 0u && !hx_write_all_fd(ofd, range_tmp.data(), ex.length)) {
-                        last_error = "File write failed: " + full; ok = false; break;
-                    }
-                    written += ex.length;
+                    ei = ej;
                 }
                 if (ok && (written != en.raw_size || asz_crc32c_final(crc_st) != en.file_crc32c)) {
                     last_error = "File integrity mismatch (CRC32C/size): " + rel;
@@ -3125,7 +3170,7 @@ public:
                 stats.extracted_files++;
             }
         } else if (ok) {
-            // フル展開パス: 同 Pack 複数ファイルは全コア並列書出、大単体ファイルはゼロバッファ直ストリーム展開!
+            // フル展開パス: 同 Pack 複数ファイルは親ディレクトリ別グルーピング並列書出、大単体ファイルはゼロバッファ直ストリーム展開!
             auto file_single_pack_id = [&](uint32_t idx) -> uint32_t {
                 const AszEntryDesc& en = dir.entries[idx];
                 if (en.num_extents == 0u) return UINT32_MAX - 1u; // 空ファイル群
@@ -3151,74 +3196,147 @@ public:
                 }
                 size_t group_cnt = fj - fi;
 
-                // Path 2B: 複数ファイル (Solid Pack 等) → Pack を 1 回復号し、APFS 最適な 4 ワーカー並列書出!
-                // (10 スレッド同時 open は同一ディレクトリ vnode ロック競合を起こすため 4 ワーカーに制限)
+                // Path 2B: 複数ファイル (Solid Pack 等) → Pack を 1 回復号し、親ディレクトリ単位グルーピング + 4 ワーカー並列書出!
+                // ・APFS の O_CREAT カタログロックは 3〜4 スレッドが最速 (8+ スレッドはロック競合で劣化)
+                // ・親ディレクトリ単位にまとめることで同一ディレクトリ vnode ロック競合を根絶しつつ VFS namecache を最大活用!
                 if (group_cnt >= 2u && pid0 != UINT32_MAX) {
-                    const std::vector<uint8_t>* pdata = nullptr;
+                    const AszPackLruCache::Slot* pdata = nullptr;
                     if (pid0 != UINT32_MAX - 1u) {
                         pdata = get_decoded_pack(pid0);
                         if (!pdata) { ok = false; break; }
                     }
                     const uint8_t* pack_bytes = pdata ? pdata->data() : nullptr;
-                    const uint32_t* grp_ptr   = file_entries.data() + fi;
                     const AszParsedDir* dir_p = &dir;
                     const std::string*  od_p  = &out_dir;
-                    std::atomic<int> first_err{-1};
-                    std::atomic<uint64_t> batch_bytes{0u};
-                    std::atomic<size_t> next_k{0u};
-                    std::atomic<int>* first_err_p = &first_err;
-                    std::atomic<uint64_t>* batch_bytes_p = &batch_bytes;
-                    std::atomic<size_t>* next_k_p = &next_k;
-                    const size_t n_workers = std::min((size_t)4u, group_cnt);
 
-                    dispatch_apply(n_workers, par_q, ^(size_t /*w*/) {
-                        while (true) {
-                            if (first_err_p->load(std::memory_order_relaxed) >= 0) return;
-                            size_t k = next_k_p->fetch_add(1u, std::memory_order_relaxed);
-                            if (k >= group_cnt) break;
-
-                            uint32_t eidx = grp_ptr[k];
-                            const AszEntryDesc& en = dir_p->entries[eidx];
-                            std::string rel  = dir_p->entry_path(en);
-                            std::string full = *od_p + "/" + rel;
-                            mode_t want_mode = (mode_t)(en.mode & 0777u);
-
-                            int ofd = asz_open_create_safe(full.c_str(), want_mode);
-                            if (ofd < 0) {
-                                int exp = -1; first_err_p->compare_exchange_strong(exp, (int)eidx);
-                                return;
-                            }
-                            if (en.raw_size >= 256u * 1024u) hx_preallocate_fd(ofd, en.raw_size);
-
-                            uint32_t crc_st = asz_crc32c_init();
-                            uint64_t written = 0u;
-                            bool lok = true;
-                            for (uint32_t ei = 0u; ei < en.num_extents; ++ei) {
-                                const AszExtentDesc& ex = dir_p->extents[en.first_extent + ei];
-                                const AszChunkDesc&  ch = dir_p->chunks[ex.chunk_id];
-                                const uint8_t* ptr = pack_bytes + ch.offset_in_pack + ex.offset_in_chunk;
-                                crc_st = asz_crc32c_update(crc_st, ptr, ex.length);
-                                if (ex.length > 0u && !hx_write_all_fd(ofd, ptr, ex.length)) {
-                                    lok = false; break;
-                                }
-                                written += ex.length;
-                            }
-                            if (lok && (written != en.raw_size || asz_crc32c_final(crc_st) != en.file_crc32c)) {
-                                lok = false;
-                            }
-                            if (lok) {
-                                if ((want_mode & cur_umask) != 0u) fchmod(ofd, want_mode);
-                                asz_set_mtime_ns_fd(ofd, en.mtime_ns);
-                            }
-                            if (close(ofd) != 0) lok = false;
-                            if (!lok) {
-                                unlink(full.c_str());
-                                int exp = -1; first_err_p->compare_exchange_strong(exp, (int)eidx);
-                                return;
-                            }
-                            batch_bytes_p->fetch_add(written, std::memory_order_relaxed);
+                    struct DirBatch {
+                        std::vector<uint32_t> entries;
+                    };
+                    std::unordered_map<std::string, size_t> dir_map;
+                    dir_map.reserve(std::min(group_cnt, (size_t)512u));
+                    std::vector<DirBatch> dir_batches;
+                    for (size_t k = fi; k < fj; ++k) {
+                        uint32_t eidx = file_entries[k];
+                        std::string rel = dir.entry_path(dir.entries[eidx]);
+                        std::string pdir = asz_parent_dir(rel);
+                        auto it = dir_map.find(pdir);
+                        if (it == dir_map.end()) {
+                            size_t di = dir_batches.size();
+                            dir_map.emplace(std::move(pdir), di);
+                            dir_batches.push_back({ { eidx } });
+                        } else {
+                            dir_batches[it->second].entries.push_back(eidx);
                         }
-                    });
+                    }
+
+                    std::atomic<int>      first_err{-1};
+                    std::atomic<uint64_t> batch_bytes{0u};
+                    std::atomic<int>*      first_err_p   = &first_err;
+                    std::atomic<uint64_t>* batch_bytes_p = &batch_bytes;
+
+                    auto extract_one_entry = [&](uint32_t eidx) -> bool {
+                        const AszEntryDesc& en = dir_p->entries[eidx];
+                        std::string rel  = dir_p->entry_path(en);
+                        std::string full = *od_p + "/" + rel;
+                        mode_t want_mode = (mode_t)(en.mode & 0777u);
+
+                        int ofd = asz_open_create_safe(full.c_str(), want_mode);
+                        if (ofd < 0) return false;
+                        if (en.raw_size >= 256u * 1024u) hx_preallocate_fd(ofd, en.raw_size);
+
+                        uint32_t crc_st = asz_crc32c_init();
+                        uint64_t written = 0u;
+                        bool lok = true;
+                        for (uint32_t ei = 0u; ei < en.num_extents; ++ei) {
+                            const AszExtentDesc& ex = dir_p->extents[en.first_extent + ei];
+                            const AszChunkDesc&  ch = dir_p->chunks[ex.chunk_id];
+                            const uint8_t* ptr = pack_bytes + ch.offset_in_pack + ex.offset_in_chunk;
+                            crc_st = asz_crc32c_update(crc_st, ptr, ex.length);
+                            if (ex.length > 0u && !hx_write_all_fd(ofd, ptr, ex.length)) {
+                                lok = false; break;
+                            }
+                            written += ex.length;
+                        }
+                        if (lok && (written != en.raw_size || asz_crc32c_final(crc_st) != en.file_crc32c)) {
+                            lok = false;
+                        }
+                        if (lok) {
+                            if ((want_mode & cur_umask) != 0u) fchmod(ofd, want_mode);
+                            asz_set_mtime_ns_fd(ofd, en.mtime_ns);
+                        }
+                        if (close(ofd) != 0) lok = false;
+                        if (!lok) {
+                            unlink(full.c_str());
+                            return false;
+                        }
+                        batch_bytes_p->fetch_add(written, std::memory_order_relaxed);
+                        return true;
+                    };
+                    const auto* ext_fn_p = &extract_one_entry;
+
+                    if (dir_batches.size() >= 4u) {
+                        std::sort(dir_batches.begin(), dir_batches.end(),
+                                  [](const DirBatch& a, const DirBatch& b) { return a.entries.size() > b.entries.size(); });
+                        // 偏った巨大単一ディレクトリ (>50% かつ >=64 ファイル) があれば先行 4w 処理してストラグラー防止
+                        size_t start_di = 0u;
+                        if (dir_batches[0].entries.size() >= 64u && dir_batches[0].entries.size() * 2u > group_cnt) {
+                            const uint32_t* ep = dir_batches[0].entries.data();
+                            const size_t    ne = dir_batches[0].entries.size();
+                            std::atomic<size_t> nk{0u};
+                            std::atomic<size_t>* nk_p = &nk;
+                            dispatch_apply(std::min((size_t)4u, ne), par_q, ^(size_t /*w*/) {
+                                while (true) {
+                                    if (first_err_p->load(std::memory_order_relaxed) >= 0) return;
+                                    size_t k = nk_p->fetch_add(1u, std::memory_order_relaxed);
+                                    if (k >= ne) break;
+                                    if (!(*ext_fn_p)(ep[k])) {
+                                        int exp = -1; first_err_p->compare_exchange_strong(exp, (int)ep[k]);
+                                        return;
+                                    }
+                                }
+                            });
+                            start_di = 1u;
+                        }
+                        const size_t rem_dirs = dir_batches.size() - start_di;
+                        if (rem_dirs > 0u && first_err.load(std::memory_order_relaxed) < 0) {
+                            const DirBatch* db_p = dir_batches.data();
+                            const size_t    ndb  = dir_batches.size();
+                            std::atomic<size_t> next_di{start_di};
+                            std::atomic<size_t>* ndi_p = &next_di;
+                            const size_t nw = std::min((size_t)4u, rem_dirs);
+                            dispatch_apply(nw, par_q, ^(size_t /*w*/) {
+                                while (true) {
+                                    if (first_err_p->load(std::memory_order_relaxed) >= 0) return;
+                                    size_t di = ndi_p->fetch_add(1u, std::memory_order_relaxed);
+                                    if (di >= ndb) break;
+                                    for (uint32_t eidx : db_p[di].entries) {
+                                        if (first_err_p->load(std::memory_order_relaxed) >= 0) return;
+                                        if (!(*ext_fn_p)(eidx)) {
+                                            int exp = -1; first_err_p->compare_exchange_strong(exp, (int)eidx);
+                                            return;
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    } else {
+                        const uint32_t* grp_ptr = file_entries.data() + fi;
+                        std::atomic<size_t> next_k{0u};
+                        std::atomic<size_t>* next_k_p = &next_k;
+                        const size_t n_workers = std::min((size_t)4u, group_cnt);
+                        dispatch_apply(n_workers, par_q, ^(size_t /*w*/) {
+                            while (true) {
+                                if (first_err_p->load(std::memory_order_relaxed) >= 0) return;
+                                size_t k = next_k_p->fetch_add(1u, std::memory_order_relaxed);
+                                if (k >= group_cnt) break;
+                                uint32_t eidx = grp_ptr[k];
+                                if (!(*ext_fn_p)(eidx)) {
+                                    int exp = -1; first_err_p->compare_exchange_strong(exp, (int)eidx);
+                                    return;
+                                }
+                            }
+                        });
+                    }
 
                     int eidx = first_err.load();
                     if (eidx >= 0) {
@@ -3287,7 +3405,7 @@ public:
                         }
                     }
 
-                    const std::vector<uint8_t>* pdata = get_decoded_pack(pid);
+                    const AszPackLruCache::Slot* pdata = get_decoded_pack(pid);
                     if (!pdata) { ok = false; break; }
                     // 同一 Pack 内の物理連続 Extent 群をラン結合して 1 回のゼロコピー書出へ統合!
                     const uint32_t run_start_off = ch0.offset_in_pack + ex0.offset_in_chunk;
@@ -3406,45 +3524,66 @@ public:
         maybe_warmup_gpu_decode(eng, dir);
 
         AszExtractStats stats;
-        struct PackCacheSlot { uint32_t pack_id = UINT32_MAX; uint64_t lru_ts = 0u; std::vector<uint8_t> data; };
-        PackCacheSlot cache[2];
-        uint64_t lru_clock = 0u;
+        AszPackLruCache cache;
 
-        auto get_pack = [&](uint32_t pid) -> const std::vector<uint8_t>* {
-            for (int k = 0; k < 2; ++k) {
-                if (cache[k].pack_id == pid) { cache[k].lru_ts = ++lru_clock; return &cache[k].data; }
+        // 大単体ファイル (>= 96 MiB かつ >= 4 Pack) のみ 2 スロット非同期書出で Pack 間パイプライン重畳!
+        // (小〜中ファイルは単一再利用スロット dec_out_slots[0] のみ使い、追加 16 MiB ページフォルトと RSS 増を回避!)
+        const bool           use_interpack_async = (en.raw_size >= 96ull * 1024ull * 1024ull && dir.packs.size() >= 4u);
+        dispatch_queue_t     wr_q    = use_interpack_async ? dispatch_queue_create("aplz.d.write", DISPATCH_QUEUE_SERIAL) : nil;
+        dispatch_group_t     wr_grp  = use_interpack_async ? dispatch_group_create() : nil;
+        dispatch_semaphore_t wr_sem  = use_interpack_async ? dispatch_semaphore_create(2) : nil;
+        HxRawBuf             wr_slots[2];
+        uint32_t             wr_idx  = 0u;
+        std::atomic<bool>    wr_fail{false};
+        std::atomic<bool>*   wr_fail_p = &wr_fail;
+        bool                 cache_wr_inflight = false;
+
+        auto wait_writes = [&]() {
+            if (use_interpack_async) {
+                dispatch_group_wait(wr_grp, DISPATCH_TIME_FOREVER);
+                cache_wr_inflight = false;
             }
-            int victim = (cache[0].lru_ts <= cache[1].lru_ts) ? 0 : 1;
+        };
+
+        auto get_pack = [&](uint32_t pid) -> const AszPackLruCache::Slot* {
+            if (const auto* hit = cache.find(pid)) return hit;
             const AszPackDesc& pk = dir.packs[pid];
+            if (cache_wr_inflight && cache.needs_eviction(pk.raw_size)) {
+                wait_writes();
+            }
+            int victim = cache.prepare_slot(pk.raw_size);
             if (pk.comp_size >= 1024u * 1024u) hx_advise_read_fd(fd, pk.file_offset, pk.comp_size);
             const uint8_t* pb = mapped + pk.file_offset;
             if (!asz_verify_pack_stream_crc(pb, (size_t)pk.comp_size, pk.pack_crc32c)) {
                 last_error = "Pack CRC32C mismatch"; return nullptr;
             }
-            if (!eng.decompress(pb, (size_t)pk.comp_size, cache[victim].data) ||
-                cache[victim].data.size() != pk.raw_size) {
+            cache.slots[victim].buf.ensure(pk.raw_size);
+            size_t dec_sz = 0u;
+            if (!cache.slots[victim].buf.data() ||
+                !eng.decompress_into(pb, (size_t)pk.comp_size,
+                                     cache.slots[victim].buf.data(), pk.raw_size, &dec_sz) ||
+                dec_sz != pk.raw_size) {
                 last_error = "Pack decompression failed"; return nullptr;
             }
-            cache[victim].pack_id = pid;
-            cache[victim].lru_ts  = ++lru_clock;
+            cache.commit_slot(victim, pid, dec_sz);
             stats.packs_decoded++;
             stats.blocks_decoded += (pk.raw_size + HX_BLOCK_SIZE - 1u) / HX_BLOCK_SIZE;
-            return &cache[victim].data;
+            return &cache.slots[victim];
         };
 
-        // 連続パック全体を参照する Extent 列は、メモリ確保ゼロの 2 スロット非同期書出 + GF(2) ブロック CRC 結合で直接展開!
+        // 連続パック全体を参照する Extent 列は、2 スロット非同期書出 + GF(2) ブロック CRC 結合で Pack 間パイプライン展開!
         uint32_t file_crc = 0u;
         uint64_t written = 0u;
         bool ok = true;
         uint32_t ei = 0u;
-        while (ei < en.num_extents) {
+        while (ei < en.num_extents && !wr_fail.load(std::memory_order_acquire)) {
             const AszExtentDesc& ex0 = dir.extents[en.first_extent + ei];
             const AszChunkDesc&  ch0 = dir.chunks[ex0.chunk_id];
             const uint32_t       pid = ch0.pack_id;
             const AszPackDesc&   pk  = dir.packs[pid];
 
             // Pack 全体 [0 .. pk.raw_size) を連続参照し、かつキャッシュ未載なら直接ストリーミング展開
-            bool cached = (cache[0].pack_id == pid || cache[1].pack_id == pid);
+            bool cached = cache.contains(pid);
             if (!cached && ch0.offset_in_pack == 0u && ex0.offset_in_chunk == 0u && pk.raw_size >= 1024u * 1024u) {
                 uint32_t expect_off = 0u;
                 uint32_t ej = ei;
@@ -3471,9 +3610,41 @@ public:
                             last_error = "Pack CRC32C mismatch";
                             ok = false; break;
                         }
-                        if (!eng.decompress_core(pb, (size_t)pk.comp_size, nullptr, fout, nullptr, &file_crc)) {
-                            last_error = "Streaming pack decompression failed";
-                            ok = false; break;
+                        if (use_interpack_async && pk.raw_size <= HeteroEngine::MB_BYTES) {
+                            dispatch_semaphore_wait(wr_sem, DISPATCH_TIME_FOREVER);
+                            if (wr_fail.load(std::memory_order_acquire)) {
+                                dispatch_semaphore_signal(wr_sem);
+                                last_error = "Write failed"; ok = false; break;
+                            }
+                            uint32_t s = wr_idx++ & 1u;
+                            wr_slots[s].ensure(pk.raw_size);
+                            size_t dec_sz = 0u;
+                            if (!wr_slots[s].data() ||
+                                !eng.decompress_into(pb, (size_t)pk.comp_size,
+                                                     wr_slots[s].data(), pk.raw_size, &dec_sz, nullptr, &file_crc) ||
+                                dec_sz != pk.raw_size) {
+                                dispatch_semaphore_signal(wr_sem);
+                                last_error = "Streaming pack decompression failed";
+                                ok = false; break;
+                            }
+                            const uint8_t* wbuf = wr_slots[s].data();
+                            dispatch_group_enter(wr_grp);
+                            dispatch_async(wr_q, ^{
+                                if (!wr_fail_p->load(std::memory_order_relaxed) &&
+                                    !hx_write_all_fd(ofd, wbuf, dec_sz)) {
+                                    wr_fail_p->store(true, std::memory_order_release);
+                                }
+                                dispatch_semaphore_signal(wr_sem);
+                                dispatch_group_leave(wr_grp);
+                            });
+                        } else {
+                            // <96 MiB 単体ファイルまたは >16 MiB 大型パックは再利用 dec_out_slots で直展開 (最小 RSS!)
+                            wait_writes();
+                            if (wr_fail.load(std::memory_order_acquire)) { last_error = "Write failed"; ok = false; break; }
+                            if (!eng.decompress_core(pb, (size_t)pk.comp_size, nullptr, fout, nullptr, &file_crc)) {
+                                last_error = "Streaming pack decompression failed";
+                                ok = false; break;
+                            }
                         }
                         if (sz >= 2048ull * 1024ull * 1024ull) {
                             asz_madvise_dontneed(mapped, (size_t)pk.file_offset, (size_t)(pk.file_offset + pk.comp_size));
@@ -3487,9 +3658,9 @@ public:
                 }
             }
 
-            const std::vector<uint8_t>* pdata = get_pack(pid);
+            const AszPackLruCache::Slot* pdata = get_pack(pid);
             if (!pdata) { ok = false; break; }
-            // 同一 Pack 内の物理連続 Extent 群をラン結合して 1 回のゼロコピー大ブロック書出へ統合!
+            // 同一 Pack 内の物理連続 Extent 群をラン結合して 1 回のゼロコピー大ブロック非同期書出へ統合!
             const uint32_t run_start_off = ch0.offset_in_pack + ex0.offset_in_chunk;
             uint64_t run_len = 0u;
             while (ei < en.num_extents) {
@@ -3504,10 +3675,32 @@ public:
                 run_len += ex.length;
                 ei++;
             }
-            if (run_len > 0u && fwrite(pdata->data() + run_start_off, 1, (size_t)run_len, fout) != (size_t)run_len) {
-                last_error = "Write failed"; ok = false; break;
+            if (run_len > 0u) {
+                const uint8_t* wbuf = pdata->data() + run_start_off;
+                const size_t   wlen = (size_t)run_len;
+                if (use_interpack_async && wlen >= 1024u * 1024u) {
+                    cache_wr_inflight = true;
+                    dispatch_group_enter(wr_grp);
+                    dispatch_async(wr_q, ^{
+                        if (!wr_fail_p->load(std::memory_order_relaxed) &&
+                            !hx_write_all_fd(ofd, wbuf, wlen)) {
+                            wr_fail_p->store(true, std::memory_order_release);
+                        }
+                        dispatch_group_leave(wr_grp);
+                    });
+                } else {
+                    if (use_interpack_async) wait_writes();
+                    if (wr_fail.load(std::memory_order_acquire) || !hx_write_all_fd(ofd, wbuf, wlen)) {
+                        last_error = "Write failed"; ok = false; break;
+                    }
+                }
             }
             written += run_len;
+        }
+        wait_writes();
+        if (wr_fail.load(std::memory_order_acquire)) {
+            if (last_error.empty()) last_error = "Write failed";
+            ok = false;
         }
         if (fclose(fout) != 0) ok = false;
         munmap(m, sz);
@@ -3559,7 +3752,7 @@ public:
             }
         }
 
-        auto get_pack = [&](uint32_t pid) -> const std::vector<uint8_t>* {
+        auto get_pack = [&](uint32_t pid) -> const AszPackLruCache::Slot* {
             if (const auto* hit = cache.find(pid)) return hit;
             const AszPackDesc& pk = dir.packs[pid];
             int victim = cache.prepare_slot(pk.raw_size);
@@ -3568,15 +3761,19 @@ public:
             if (!asz_verify_pack_stream_crc(pb, (size_t)pk.comp_size, pk.pack_crc32c)) {
                 last_error = "Pack CRC32C mismatch"; return nullptr;
             }
-            if (!eng.decompress(pb, (size_t)pk.comp_size, cache.slots[victim].data) ||
-                cache.slots[victim].data.size() != pk.raw_size) {
+            cache.slots[victim].buf.ensure(pk.raw_size);
+            size_t dec_sz = 0u;
+            if (!cache.slots[victim].buf.data() ||
+                !eng.decompress_into(pb, (size_t)pk.comp_size,
+                                     cache.slots[victim].buf.data(), pk.raw_size, &dec_sz) ||
+                dec_sz != pk.raw_size) {
                 last_error = "Pack decode failed"; return nullptr;
             }
-            cache.commit_slot(victim, pid);
+            cache.commit_slot(victim, pid, dec_sz);
             pack_verified[pid] = 1u;
             stats.packs_decoded++;
             stats.blocks_decoded += (pk.raw_size + HX_BLOCK_SIZE - 1u) / HX_BLOCK_SIZE;
-            return &cache.slots[victim].data;
+            return &cache.slots[victim];
         };
 
         // Pack 順にエントリを検証し、各 Pack の復号回数を最小化 (LRU スラッシング完全防止)
@@ -3635,7 +3832,7 @@ public:
                 }
 
                 // 同一 Pack 内の連続 Extent 群をまとめて全コア並列 Chunk CRC 検証 + GF(2) 結合!
-                const std::vector<uint8_t>* pdata = get_pack(pid);
+                const AszPackLruCache::Slot* pdata = get_pack(pid);
                 if (!pdata) { ok = false; break; }
                 uint32_t ej = ei + 1u;
                 while (ej < en.num_extents &&

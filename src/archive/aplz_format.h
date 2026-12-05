@@ -4,7 +4,7 @@
 //   [AszFileHeader: 40 B] (magic="APLZ", version=4, directory_offset, directory_comp_size, header_crc32c)
 //   [Data Packs: Phase 2 ASZ2 圧縮パック列]
 //     - 小ファイル (< 64 KiB): 型別 Solid Grouping (TEXT / CODE / NUMERIC / MEDIA / BINARY, 上限 4 MiB/Pack)
-//     - 大ファイル (>= 64 KiB): FastCDC 重複排除済みユニークチャンク列 (上限 64 MiB/Pack)
+//     - 大ファイル (>= 64 KiB): FastCDC 重複排除済みユニークチャンク列 (目標 16 MiB/Pack)
 //   [Compressed Central Directory: Phase 2 ASZ2 圧縮済みメタデータ]
 //     - AszDirHeader
 //     - AszPackDesc[num_packs]
@@ -45,14 +45,14 @@ static const uint8_t  ASZ_NUM_CLASSES       = 5u;
 // チャンク / パック設計定数
 static const uint32_t ASZ_SMALL_FILE_THRESH = 65536u;               // < 64 KiB は型別 Solid Grouping
 static const uint32_t ASZ_SOLID_PACK_MAX    = 4u * 1024u * 1024u;   // Solid Pack 上限 4 MiB
-static const uint32_t ASZ_LARGE_PACK_MAX    = 128u * 1024u * 1024u; // 大ファイル FastCDC Pack 上限 128 MiB (内部 256 KiB 独立シーク)
-static const uint32_t ASZ_STREAM_PACK_MAX   = 256u * 1024u * 1024u; // 非重複排除ダイレクトストリーム Pack 上限 256 MiB
+static const uint32_t ASZ_LARGE_PACK_MAX    = 16u * 1024u * 1024u;  // 大ファイル FastCDC Pack 目標上限 16 MiB (= HeteroEngine MB_BYTES、内部 256 KiB 独立シーク)
+static const uint32_t ASZ_STREAM_PACK_MAX   = 16u * 1024u * 1024u;  // 非重複排除ダイレクトストリーム Pack 目標上限 16 MiB (省 RSS ストリーミング)
 
 // ─── バイナリ構造体 (1 バイトアライン固定) ──────────────────────────────────────
 #pragma pack(push, 1)
 struct AszFileHeader {
-    uint8_t  magic[4];            // "ASZ\x01"
-    uint32_t version;             // 1
+    uint8_t  magic[4];            // "APLZ"
+    uint32_t version;             // 4 (ASZ_VERSION)
     uint32_t flags;               // ASZ_FLAG_*
     uint32_t level;               // 1 / 3 / 6
     uint64_t directory_offset;    // ファイル先頭からのセントラルディレクトリ開始位置
@@ -71,9 +71,9 @@ struct AszDirHeader {
 };
 
 struct AszPackDesc {
-    uint64_t file_offset;         // .asz ファイル内での ASZ2 パック開始位置
+    uint64_t file_offset;         // .aplz ファイル内での ASZ2 パック開始位置
     uint64_t comp_size;           // ASZ2 圧縮バイト数
-    uint32_t raw_size;            // パック内非圧縮バイト数 (<= 32 MiB)
+    uint32_t raw_size;            // パック内非圧縮バイト数 (通常 <= 16 MiB、既存アーカイブの大型パックも互換復号可)
     uint32_t pack_crc32c;         // 圧縮パックバイト列の CRC32C
     uint8_t  solid_class;         // ASZ_CLASS_*
     uint8_t  is_solid;            // 1 = 小ファイル Solid Pack, 0 = 大ファイル FastCDC Pack

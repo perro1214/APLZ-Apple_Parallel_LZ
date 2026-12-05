@@ -278,7 +278,7 @@ Phase 3（`src/archive/`）は、一時 `.tar` ファイルを完全に廃止し
 | ファイル規模 | 格納方式 | パック上限 | 狙い |
 |---|---|---|---|
 | **小ファイル (`< 64 KiB`)** | **5 クラス型別 Solid Grouping** | `4 MiB` (`ASZ_SOLID_PACK_MAX`) | 類似コンテンツを連続結合してクロスファイル LZ 圧縮率を劇的に向上させつつ、部分展開時の復号上限を 4 MiB に抑える |
-| **大ファイル (`>= 64 KiB`)** | **並列正規化 FastCDC 重複排除 + 連続スパン直圧縮** | 目標 `16 MiB` (`PACK_TARGET_MAX`, 形式上限 `128 MiB` `ASZ_LARGE_PACK_MAX`) / `256 MiB` (`ASZ_STREAM_PACK_MAX`, `--no-dedup`) | 同一・類似チャンクを 1 回のみ格納。重複のない連続ユニークチャンク列はコピーせず `mmap`/ダイレクトバッファから直接 `ASZ2` パックへストリーミング圧縮（`--no-dedup` 時は FastCDC を省略し 256 MiB 単位で直圧縮） |
+| **大ファイル (`>= 64 KiB`)** | **並列正規化 FastCDC 重複排除 + 連続スパン直圧縮** | `16 MiB` (`ASZ_LARGE_PACK_MAX` / `PACK_TARGET_MAX`、`--no-dedup` 時も `16 MiB` `ASZ_STREAM_PACK_MAX`) | 同一・類似チャンクを 1 回のみ格納。重複のない連続ユニークチャンク列はコピーせず `mmap`/ダイレクトバッファから直接 `ASZ2` パックへストリーミング圧縮（`--no-dedup` 時は FastCDC を省略し 16 MiB 単位で省 RSS ダイレクト直圧縮） |
 
 #### 5 クラス型分類（`asz_classify_file`）
 先頭マジックバイト → 拡張子 → 先頭 256 B の制御文字比率の順で高速分類する。
@@ -333,7 +333,7 @@ Phase 3（`src/archive/`）は、一時 `.tar` ファイルを完全に廃止し
   [AszPackDesc × num_packs] (各 32 B)
     uint64_t file_offset
     uint64_t comp_size
-    uint32_t raw_size           // <= 128 MiB (FastCDC) / <= 256 MiB (--no-dedup)
+    uint32_t raw_size           // 通常 <= 16 MiB (既存アーカイブの大型パックも互換復号可)
     uint32_t pack_crc32c
     uint8_t  solid_class        // ASZ_CLASS_*
     uint8_t  is_solid           // 1=Solid Pack, 0=Large FastCDC Pack
@@ -376,10 +376,10 @@ Phase 3（`src/archive/`）は、一時 `.tar` ファイルを完全に廃止し
 
 1. **O(1) 一覧表示 (`aplz l`)**: `AszFileHeader` (40 B) と末尾の `Central Directory` のみを読んで表示するため、GB 級アーカイブでも数ミリ秒で完了する。
 2. **256 KiB ブロック単位 O(1) 部分展開 (`aplz x archive.aplz -C out <path>`)**:
-   - 指定ファイルが参照する Extent の `(pack_id, offset_in_pack, length)` のみを抽出し、`HeteroEngine::decompress_range` で該当 256 KiB ブロックだけを選択復号する（例: 128 MiB パック内の 128 KiB ファイルでも 1 ブロック = 256 KiB のみ復号、0.3 ms 未満）。
+   - 指定ファイルが参照する Extent のうち同一 Pack 内で物理連続する範囲をラン結合し、`HeteroEngine::decompress_range`（複数ブロック時は並列＋範囲内フルブロック直復号）で該当 256 KiB ブロックだけを選択復号する（重複ブロック復号を排除。例: 16 MiB〜大型パック内の 128 KiB ファイルでも 1 ブロック = 256 KiB のみ復号、0.3 ms 未満）。
 3. **パック順序最適化・並列ファイル書出・ゼロバッファ直展開**:
-   - 全展開 (`extract`) および検証 (`verify`) では、対象ファイルを `(first_pack_id, offset_in_pack)` 順にソートし、**バイト予算制 Pack LRU キャッシュ（`AszPackLruCache`: 最大 16 スロット / 160 MiB 上限）**＋`F_RDADVISE` 先読みを併用する。大型パック（`>= 64 MiB`、総展開サイズ `>= 128 MiB`）を含むアーカイブでは非同期 GPU デコード (`warmup_gpu_decode_async`) を先行起動する。同一 Pack 内の複数ファイル（Solid Pack 等）は APFS ディレクトリ vnode ロック競合を回避する 4 ワーカー並列ワークスティーリングで書出を行い、`umask` 事前キャッシュによる不要 `fchmod` 省略と同一パック内連続エクステントのゼロコピー `fwrite` 結合も実施する。
-   - 非共有の連続大パックでは、`extract` / `extract_single_file` 双方で APFS `F_PREALLOCATE` + 3 スロット非同期ストリーミング直書出を行い、`verify` でも出力バッファ確保ゼロのストリーミング検証を実行する。
+   - 全展開 (`extract`)・単一ファイル展開 (`extract_single_file`)・検証 (`verify`) では、対象ファイルを `(first_pack_id, offset_in_pack)` 順にソートし、**未初期化 `HxRawBuf` 採用のバイト予算制 Pack LRU キャッシュ（`AszPackLruCache`: 最大 16 スロット / 160 MiB 上限）**＋`F_RDADVISE` 先読みを併用する。大型パック（`>= 64 MiB`、総展開サイズ `>= 128 MiB`）を含むアーカイブでは非同期 GPU デコード (`warmup_gpu_decode_async`) を先行起動する。同一 Pack 内の複数ファイル（Solid Pack 等）は親ディレクトリ単位にグルーピングして APFS ディレクトリ vnode ロック競合を回避する 4 ワーカー並列書出を行い、`umask` 事前キャッシュによる不要 `fchmod` 省略と同一パック内連続エクステントのゼロコピー書出結合も実施する。
+   - 非共有の連続大パックでは、`HeteroEngine` の再利用出力スロット（`dec_out_slots`）および `>= 96 MiB` 単一ファイル向けの 2 スロット Pack 間非同期書出＋APFS `F_PREALLOCATE` により低 RSS・高速直展開を行い、`verify` でも出力バッファ確保ゼロのストリーミング検証を実行する。
 4. **3 重破損検知 (`aplz t` / 展開時自動検証)**:
    - Layer 1: `AszFileHeader.header_crc32c` + `Central Directory` の `ASZ2` ブロック CRC32C
    - Layer 2: 各パックの `AszPackDesc.pack_crc32c`（圧縮ストリーム全体の破損検知）+ `HxBlockHeader.crc32c` + rANS 32 レーン終端状態厳密検証

@@ -115,7 +115,7 @@ Measured on Apple M4 (10-core CPU / 10-core GPU, UMA, macOS, `aplz` v4.0.0). All
 | **FP32 Telemetry** | **41.0%** / **2,617** / **4,813 MB/s** | **38.4%** / **2,087** / **4,881 MB/s** | 75.5% / 1,303 / 1,036 MB/s | 99.9% / 1,737 / 2,120 MB/s |
 | **Mixed Real** | **48.5%** / **3,560** / **3,745 MB/s** | **48.4%** / 3,342 / **3,735 MB/s** | 57.9% / 3,529 / 2,022 MB/s | 72.6% / 1,303 / 1,984 MB/s |
 
-> **Tip**: For unique large numeric tensors without cross-chunk redundancy, `--no-dedup` bypasses FastCDC and streams 256 MiB packs directly (e.g., `FP16 Weights` up to **4,145 MB/s** compress / **4,524 MB/s** decompress, `FP32 Telemetry` up to **3,367 MB/s** compress / **4,872 MB/s** decompress).
+> **Tip**: For unique large numeric tensors without cross-chunk redundancy, `--no-dedup` bypasses FastCDC and streams 16 MiB packs directly with low peak RSS (e.g., `FP16 Weights` up to **4,145 MB/s** compress / **4,524 MB/s** decompress, `FP32 Telemetry` up to **3,367 MB/s** compress / **4,872 MB/s** decompress).
 
 ---
 

@@ -284,9 +284,11 @@ public:
     DecSlot         dec_slots[DEC_SLOTS];
     HxLzBlockOutput cpu_lz_outs[MB_BLOCKS]; // CPU ステージ専用 1 セット (遅延 malloc, ゼロ初期化なし!)
 
-    // デコード用 CPU ワークスペース (未初期化 malloc、必要時のみ遅延確保)
+    // デコード用 CPU ワークスペース (未初期化 malloc、必要時のみ遅延確保・Pack 間再利用)
+    static const uint32_t DEC_OUT_SLOTS = 3u;
     HxRawBuf cpu_dec_stream_buf;
     HxRawBuf cpu_dec_lut_buf;
+    HxRawBuf dec_out_slots[DEC_OUT_SLOTS];
 
     bool init(const char* shader_dir, bool eager_gpu = false) {
         shader_dir_str = shader_dir ? shader_dir : ".";
@@ -1274,7 +1276,9 @@ public:
         std::vector<uint8_t>* out_vec,
         FILE*                 out_file,
         HxTimingStats*        stats = nullptr,
-        uint32_t*             inout_raw_crc = nullptr
+        uint32_t*             inout_raw_crc = nullptr,
+        uint8_t*              raw_out_dst = nullptr,
+        size_t                raw_out_cap = 0u
     ) {
         HxTimingStats st;
         CFTimeInterval t_all0 = CACurrentMediaTime();
@@ -1285,6 +1289,7 @@ public:
         if (memcmp(hdr.magic, "ASZ2", 4) != 0 || hdr.version != 1u || hdr.block_size != HX_BLOCK_SIZE)
             return false;
 
+        if (raw_out_dst && hdr.original_size > raw_out_cap) return false;
         if (out_vec) out_vec->resize((size_t)hdr.original_size);
         if (hdr.num_blocks == 0u) {
             if (stats) { st.total_s = CACurrentMediaTime() - t_all0; *stats = st; }
@@ -1296,26 +1301,25 @@ public:
         std::vector<uint64_t> block_offsets(hdr.num_blocks);
         memcpy(block_offsets.data(), in_archive + sizeof(hdr), off_bytes);
 
-        dispatch_queue_t     par_q   = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
-        dispatch_queue_t     write_q = out_file ? dispatch_queue_create("aplzx.dec.write", DISPATCH_QUEUE_SERIAL) : nil;
-        static const uint32_t OUT_WR_SLOTS = 3u;
-        dispatch_semaphore_t out_sem = out_file ? dispatch_semaphore_create(OUT_WR_SLOTS) : nil;
-        dispatch_group_t     wrt_grp = out_file ? dispatch_group_create() : nil;
-
-        HxRawBuf file_out_slots[OUT_WR_SLOTS];
-        const bool verify_only = (!out_vec && !out_file);
-        if (out_file) {
-            for (uint32_t s = 0u; s < OUT_WR_SLOTS; ++s) file_out_slots[s].ensure(MB_BYTES);
-        } else if (verify_only) {
-            file_out_slots[0].ensure(MB_BYTES);
-        }
-        HxRawBuf* file_out_ptr = file_out_slots;
-        __block bool write_failed = false;
-
         // 解凍は明示的に GPU 初期化済み (eager_gpu / warmup_gpu_decode_async) の場合のみ GPU 2 スロット使用。
         // 単発 CLI では 0ms 起動＋完全ゼロコピー ARM64 NEON 32-way が 1.5 倍高速 (実測 6.4 GB/s Verify / 3.8 GB/s File-to-File)。
         const bool use_gpu_path = gpu_dec_ready_atomic.load(std::memory_order_acquire) && !force_cpu_rans;
         const uint32_t GPU_RANS_MIN_BYTES = 1024u * 1024u;
+
+        dispatch_queue_t     par_q           = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+        const uint32_t       num_batches     = (hdr.num_blocks + MB_BLOCKS - 1u) / MB_BLOCKS;
+        static const uint32_t OUT_WR_SLOTS   = DEC_OUT_SLOTS;
+        const bool           use_async_write = (out_file != nullptr && (use_gpu_path || num_batches > 1u));
+        dispatch_queue_t     write_q         = use_async_write ? dispatch_queue_create("aplzx.dec.write", DISPATCH_QUEUE_SERIAL) : nil;
+        dispatch_semaphore_t out_sem         = use_async_write ? dispatch_semaphore_create(OUT_WR_SLOTS) : nil;
+        dispatch_group_t     wrt_grp         = use_async_write ? dispatch_group_create() : nil;
+
+        const bool verify_only = (!out_vec && !out_file && !raw_out_dst);
+        const size_t slot_bytes = (size_t)std::min((uint64_t)MB_BYTES, hdr.original_size);
+        const uint32_t need_slots = out_file ? std::min(OUT_WR_SLOTS, num_batches) : (verify_only ? 1u : 0u);
+        for (uint32_t s = 0u; s < need_slots; ++s) dec_out_slots[s].ensure(slot_bytes);
+        HxRawBuf* file_out_ptr = dec_out_slots;
+        __block bool write_failed = false;
 
         // 共通ブロック展開ラムダ (LZ 展開 + NEON 逆変換 + HW CRC32C)
         auto decode_blocks_cpu = ^bool(const DecBlockPlan* dplans_ptr, uint32_t bc, uint8_t* dst_base) {
@@ -1644,8 +1648,9 @@ public:
                         if (!dec_failed) {
                             if (out_file) dispatch_semaphore_wait(out_sem, DISPATCH_TIME_FOREVER);
                             uint8_t* dst_base = out_file ? file_out_ptr[out_slt].data()
-                                                         : (out_vec ? (out_vec->data() + ds_ptr->batch_off)
-                                                                    : file_out_ptr[0].data());
+                                                         : (raw_out_dst ? (raw_out_dst + ds_ptr->batch_off)
+                                                                        : (out_vec ? (out_vec->data() + ds_ptr->batch_off)
+                                                                                   : file_out_ptr[0].data()));
                             CFTimeInterval tlz0 = CACurrentMediaTime();
                             if (!decode_blocks_cpu(ds_ptr->dplans, ds_ptr->bc, dst_base)) {
                                 dec_failed = true;
@@ -1713,11 +1718,12 @@ public:
             const size_t   batch_off   = (size_t)b0 * HX_BLOCK_SIZE;
             const size_t   batch_bytes = std::min((size_t)bc * HX_BLOCK_SIZE, (size_t)hdr.original_size - batch_off);
 
-            uint32_t out_slot = mb_idx % OUT_WR_SLOTS;
-            if (out_file) dispatch_semaphore_wait(out_sem, DISPATCH_TIME_FOREVER);
-            uint8_t* batch_dst_base = out_file ? file_out_slots[out_slot].data()
-                                               : (out_vec ? (out_vec->data() + batch_off)
-                                                          : file_out_slots[0].data());
+            uint32_t out_slot = use_async_write ? (mb_idx % OUT_WR_SLOTS) : 0u;
+            if (use_async_write) dispatch_semaphore_wait(out_sem, DISPATCH_TIME_FOREVER);
+            uint8_t* batch_dst_base = out_file ? dec_out_slots[out_slot].data()
+                                               : (raw_out_dst ? (raw_out_dst + batch_off)
+                                                              : (out_vec ? (out_vec->data() + batch_off)
+                                                                         : dec_out_slots[0].data()));
 
             CFTimeInterval tp0 = CACurrentMediaTime();
             HxRansStreamJob* sjobs   = cpu_sjobs_arr;
@@ -1825,7 +1831,7 @@ public:
             };
 
             auto fail_cleanup = [&]() -> bool {
-                if (out_file) {
+                if (use_async_write) {
                     dispatch_semaphore_signal(out_sem);
                     dispatch_group_wait(wrt_grp, DISPATCH_TIME_FOREVER);
                 }
@@ -1986,16 +1992,20 @@ public:
             if (out_file) {
                 const uint8_t* wbuf = batch_dst_base;
                 size_t wlen = batch_bytes;
-                dispatch_group_enter(wrt_grp);
-                dispatch_async(write_q, ^{
-                    if (!write_failed && fwrite(wbuf, 1, wlen, out_file) != wlen) write_failed = true;
-                    dispatch_semaphore_signal(out_sem);
-                    dispatch_group_leave(wrt_grp);
-                });
+                if (use_async_write) {
+                    dispatch_group_enter(wrt_grp);
+                    dispatch_async(write_q, ^{
+                        if (!write_failed && fwrite(wbuf, 1, wlen, out_file) != wlen) write_failed = true;
+                        dispatch_semaphore_signal(out_sem);
+                        dispatch_group_leave(wrt_grp);
+                    });
+                } else {
+                    if (fwrite(wbuf, 1, wlen, out_file) != wlen) return false;
+                }
             }
         }
 
-        if (out_file) {
+        if (use_async_write) {
             dispatch_group_wait(wrt_grp, DISPATCH_TIME_FOREVER);
             if (write_failed) return false;
         }
@@ -2007,6 +2017,21 @@ public:
     bool decompress(const uint8_t* in_archive, size_t in_size,
                     std::vector<uint8_t>& out_data, HxTimingStats* stats = nullptr) {
         return decompress_core(in_archive, in_size, &out_data, nullptr, stats);
+    }
+
+    // ゼロ初期化なし呼び出し元バッファへの直接復号 (AszPackLruCache / 非同期書出スロット向け)
+    bool decompress_into(const uint8_t* in_archive, size_t in_size,
+                         uint8_t* out_dst, size_t out_cap,
+                         size_t* out_size = nullptr, HxTimingStats* stats = nullptr,
+                         uint32_t* inout_raw_crc = nullptr) {
+        if (in_size < sizeof(HxArchiveHeader)) return false;
+        HxArchiveHeader hdr;
+        memcpy(&hdr, in_archive, sizeof(hdr));
+        if (hdr.original_size > out_cap) return false;
+        if (!decompress_core(in_archive, in_size, nullptr, nullptr, stats, inout_raw_crc, out_dst, out_cap))
+            return false;
+        if (out_size) *out_size = (size_t)hdr.original_size;
+        return true;
     }
 
     // O(1) ブロック単位ランダムアクセス部分解凍 (Phase 3 部分展開用)
@@ -2190,20 +2215,41 @@ public:
             return false;
         };
 
-        std::vector<uint8_t> blk_tmp(HX_BLOCK_SIZE);
-        for (uint32_t b = first_blk; b <= last_blk; ++b) {
+        const uint64_t orig_size = hdr.original_size;
+        auto decode_one = [orig_size, &decode_single_block,
+                           range_off, range_len, out_buf](uint32_t b) -> bool {
+            const uint64_t b_start = (uint64_t)b * HX_BLOCK_SIZE;
+            const uint64_t exp_raw = std::min((uint64_t)HX_BLOCK_SIZE, orig_size - b_start);
+            const uint64_t b_end   = b_start + exp_raw;
+            const uint64_t c_start = std::max(range_off, b_start);
+            const uint64_t c_end   = std::min(range_off + range_len, b_end);
             uint32_t b_raw = 0u;
-            if (!decode_single_block(b, blk_tmp.data(), b_raw)) return false;
-
-            uint64_t b_start = (uint64_t)b * HX_BLOCK_SIZE;
-            uint64_t b_end   = b_start + b_raw;
-            uint64_t c_start = std::max(range_off, b_start);
-            uint64_t c_end   = std::min(range_off + range_len, b_end);
+            if (c_start == b_start && c_end == b_end) {
+                // 範囲内に丸ごと収まるブロックは out_buf へ直接復号 (中間バッファ・memcpy ゼロ!)
+                return decode_single_block(b, out_buf + (b_start - range_off), b_raw);
+            }
+            HxRawBuf blk_tmp;
+            blk_tmp.ensure(HX_BLOCK_SIZE);
+            if (!blk_tmp.data() || !decode_single_block(b, blk_tmp.data(), b_raw)) return false;
             if (c_end > c_start) {
                 memcpy(out_buf + (c_start - range_off), blk_tmp.data() + (c_start - b_start), (size_t)(c_end - c_start));
             }
+            return true;
+        };
+
+        if (n_sel == 1u) {
+            return decode_one(first_blk);
         }
-        return true;
+        std::atomic<bool> range_ok{true};
+        std::atomic<bool>* ok_p = &range_ok;
+        const auto* dec_one_p = &decode_one;
+        dispatch_apply(n_sel, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t bi) {
+            if (!ok_p->load(std::memory_order_relaxed)) return;
+            if (!(*dec_one_p)(first_blk + (uint32_t)bi)) {
+                ok_p->store(false, std::memory_order_release);
+            }
+        });
+        return range_ok.load(std::memory_order_acquire);
     }
 
     bool decompress_file(const char* in_path, const char* out_path, HxTimingStats* stats = nullptr) {
