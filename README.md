@@ -77,17 +77,19 @@ aplz d archive.aplz restored.bin
 
 ## Benchmarks (Apple M4, End-to-End File-to-File)
 
-Measured on Apple M4 (10-core CPU / 10-core GPU, UMA, macOS, `aplz` v4.0.0). All runs verified byte-for-byte with `cmp` / `dircmp`.
+Measured on Apple M4 (10-core CPU / 10-core GPU, UMA, macOS, `aplz` v4.0.0). All runs verified byte-for-byte with `cmp` / `dircmp`. Built-in macOS ZIP baselines use `ditto -c -k --sequesterRsrc [--keepParent]` / `ditto -x -k` (Finder "Compress" / Archive Utility) and `/usr/bin/zip` / `/usr/bin/unzip` (Info-ZIP 3.0).
 
-### 1. Realistic Mixed Directory (979 files, 89.4 MiB: 3-snapshot repo + 2-gen FP16 weights + FP32 telemetry + Mach-O)
+### 1. Realistic Mixed Directory (979 files, 92.2 MiB: 3-snapshot repo + 2-gen FP16 weights + FP32 telemetry + Mach-O)
 
 | Tool | Archive Size | Ratio | Pack | Full Extract | List | 1-File Extract |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`aplz -1`** | **12.39 MiB** | **13.9%** | **30.5 ms** | **53.0 ms** | **3.3 ms** | **3.58 ms** |
-| **`aplz -3`** | **12.33 MiB** | **13.8%** | **30.6 ms** | **62.2 ms** | **3.4 ms** | **3.64 ms** |
-| `tar+zstd -1 -T0` | 33.08 MiB | 37.0% | 337.9 ms | 343.8 ms | 46.7 ms | 46.32 ms |
-| `tar+zstd -3 -T0` | 32.39 MiB | 36.2% | 354.4 ms | 352.3 ms | 57.9 ms | 57.52 ms |
-| `tar+lz4 -1` | 47.97 MiB | 53.7% | 365.5 ms | 363.7 ms | 42.7 ms | 41.46 ms |
+| **`aplz -1`** | **24.93 MiB** | **27.0%** | **39.4 ms** | **65.9 ms** | **3.0 ms** | **4.25 ms** |
+| **`aplz -3`** | **24.35 MiB** | **26.4%** | **43.9 ms** | **63.3 ms** | **3.1 ms** | **4.14 ms** |
+| `tar+zstd -1 -T0` | 53.15 MiB | 57.7% | 362.7 ms | 410.3 ms | 67.5 ms | 66.65 ms |
+| `tar+zstd -3 -T0` | 49.25 MiB | 53.4% | 379.9 ms | 446.4 ms | 73.0 ms | 72.70 ms |
+| `tar+lz4 -1` | 68.37 MiB | 74.2% | 457.4 ms | 448.0 ms | 50.9 ms | 52.11 ms |
+| `ditto -c -k` (macOS Finder ZIP) | 56.01 MiB | 60.8% | 2,379.6 ms | 796.8 ms | — | — |
+| `zip -r` / `unzip` (macOS CLI ZIP) | 55.61 MiB | 60.3% | 2,176.7 ms | 687.0 ms | 5.4 ms | 14.90 ms |
 
 ### 2. Large Multi-GB Mixed Directories (`aplz -3` default)
 
@@ -100,20 +102,22 @@ Measured on Apple M4 (10-core CPU / 10-core GPU, UMA, macOS, `aplz` v4.0.0). All
 
 | Tool | Ratio | Archive Size | Compress | Decompress (`d`) | Extract (`x`) | Verify (`t`) / List (`l`) |
 | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
-| **`aplz -1`** | **38.24%** | **391.6 MiB** | **3,834 MB/s (0.27 s)** | **3,654 MB/s (0.28 s)** | **3,679 MB/s (0.28 s)** | Verify `0.10 s` (**9,829 MB/s**) / List `4.0 ms` |
-| **`aplz -3`** | **37.56%** | **384.6 MiB** | **3,698 MB/s (0.28 s)** | **3,729 MB/s (0.27 s)** | **3,480 MB/s (0.29 s)** | Verify `0.10 s` (**10,478 MB/s**) / List `4.3 ms` |
-| `aplz -1 --no-dedup` | 58.10% | 594.9 MiB | 2,972 MB/s (0.34 s) | 3,212 MB/s (0.32 s) | 2,894 MB/s (0.35 s) | Verify `0.13 s` (7,926 MB/s) / List `3.7 ms` |
-| `zstd -3 -T0` | 66.21% | 678.0 MiB | 1,989 MB/s (0.51 s) | 1,259 MB/s (0.81 s) | — | — |
+| **`aplz -1`** | **38.18%** | **391.0 MiB** | **4,666 MB/s (0.22 s)** | **2,961 MB/s (0.35 s)** | **2,393 MB/s (0.43 s)** | Verify `0.11 s` (**9,690 MB/s**) / List `4.2 ms` |
+| **`aplz -3`** | **37.49%** | **383.9 MiB** | **3,289 MB/s (0.31 s)** | **2,404 MB/s (0.43 s)** | **2,379 MB/s (0.43 s)** | Verify `0.10 s` (**10,371 MB/s**) / List `3.7 ms` |
+| `aplz -1 --no-dedup` | 58.09% | 594.8 MiB | 2,655 MB/s (0.39 s) | 2,214 MB/s (0.46 s) | 2,029 MB/s (0.50 s) | Verify `0.14 s` (7,423 MB/s) / List `4.1 ms` |
+| `zstd -3 -T0` | 66.22% | 678.1 MiB | 1,945 MB/s (0.53 s) | 926 MB/s (1.11 s) | — | — |
+| `ditto -c -k` (macOS Finder ZIP) | 67.81% | 694.3 MiB | 42 MB/s (24.55 s) | — | 624 MB/s (1.64 s) | — |
+| `zip` / `unzip` (macOS CLI ZIP) | 67.71% | 693.3 MiB | 40 MB/s (25.77 s) | — | 182 MB/s (5.63 s) | Verify `5.46 s` (188 MB/s) / List `2.8 ms` |
 
-### 4. Single Files — 256 MiB (`aplz` vs `zstd -3 -T0` vs `lz4 -1`)
+### 4. Single Files — 256 MiB (`aplz` vs `zstd` vs `lz4` vs macOS `ditto` / `zip`)
 
-| Dataset | `aplz -1` (Ratio / Comp / Dec) | `aplz -3` (Ratio / Comp / Dec) | `zstd -3 -T0` (Ratio / Comp / Dec) | `lz4 -1` (Ratio / Comp / Dec) |
-| :--- | :--- | :--- | :--- | :--- |
-| **Source+Docs** | 2.9% / 5,961 / 3,404 MB/s | 2.7% / 5,494 / 4,664 MB/s | 0.5% / 9,696 / 5,515 MB/s | 33.3% / 1,121 / 1,830 MB/s |
-| **Mach-O ARM64** | **1.9%** / **7,748** / **5,017 MB/s** | **1.8%** / **7,142** / **4,514 MB/s** | 39.8% / 2,001 / 1,215 MB/s | 57.4% / 752 / 1,598 MB/s |
-| **FP16 Weights** | **84.1%** / 2,796 / **4,488 MB/s** | **84.1%** / 2,835 / **4,459 MB/s** | 91.6% / 3,410 / 1,236 MB/s | 100.0% / 2,920 / 2,422 MB/s |
-| **FP32 Telemetry** | **41.0%** / **2,617** / **4,813 MB/s** | **38.4%** / **2,087** / **4,881 MB/s** | 75.5% / 1,303 / 1,036 MB/s | 99.9% / 1,737 / 2,120 MB/s |
-| **Mixed Real** | **48.5%** / **3,560** / **3,745 MB/s** | **48.4%** / 3,342 / **3,735 MB/s** | 57.9% / 3,529 / 2,022 MB/s | 72.6% / 1,303 / 1,984 MB/s |
+| Dataset | `aplz -1` (Ratio / Comp / Dec) | `aplz -3` (Ratio / Comp / Dec) | `zstd -3 -T0` (Ratio / Comp / Dec) | `lz4 -1` (Ratio / Comp / Dec) | `ditto -c -k` (Finder ZIP) | `zip` / `unzip` (CLI ZIP) |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Source+Docs** | 1.6% / 7,928 / **3,635 MB/s** | 1.5% / 7,474 / 3,254 MB/s | **0.7%** / **9,373** / 3,314 MB/s | 33.0% / 955 / 2,026 MB/s | 21.1% / 73 / 1,579 MB/s | 21.1% / 68 / 246 MB/s |
+| **Mach-O ARM64** | **1.9%** / **7,863** / **3,329 MB/s** | **1.8%** / **7,348** / **3,279 MB/s** | 39.8% / 1,879 / 1,206 MB/s | 57.4% / 746 / 1,795 MB/s | 41.8% / 38 / 752 MB/s | 41.8% / 36 / 178 MB/s |
+| **FP16 Weights** | **84.1%** / 3,097 / **3,956 MB/s** | **84.1%** / 3,185 / **4,030 MB/s** | 91.6% / **3,632** / 1,213 MB/s | 100.0% / 2,862 / 2,581 MB/s | 92.0% / 43 / 490 MB/s | 91.8% / 41 / 168 MB/s |
+| **FP32 Telemetry** | **41.0%** / **2,843** / **4,254 MB/s** | **38.4%** / **2,150** / **4,040 MB/s** | 75.5% / 1,191 / 1,029 MB/s | 99.9% / 1,692 / 2,237 MB/s | 73.6% / 37 / 525 MB/s | 73.6% / 36 / 175 MB/s |
+| **Mixed Real** | **48.2%** / **3,951** / **4,190 MB/s** | **48.1%** / **3,764** / **3,788 MB/s** | 58.0% / 3,295 / 1,972 MB/s | 72.6% / 1,262 / 2,158 MB/s | 63.7% / 52 / 945 MB/s | 63.7% / 49 / 214 MB/s |
 
 > **Tip**: For unique large numeric tensors without cross-chunk redundancy, `--no-dedup` bypasses FastCDC and streams 16 MiB packs directly with low peak RSS (e.g., `FP16 Weights` up to **4,145 MB/s** compress / **4,524 MB/s** decompress, `FP32 Telemetry` up to **3,367 MB/s** compress / **4,872 MB/s** decompress).
 
